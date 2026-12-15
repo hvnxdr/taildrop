@@ -1,0 +1,16 @@
+[Unit]
+Description=Taildrop P2P receiver daemon
+Documentation=https://github.com/hvnxdr/taildrop
+After=network-online.target tailscaled.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/taildrop daemon
+Environment=RUST_LOG=info
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

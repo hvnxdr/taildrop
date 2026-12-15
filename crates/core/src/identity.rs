@@ -1,0 +1,275 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Persistent Ed25519 identity for this device.
+#[derive(Clone)]
+pub struct DeviceIdentity {
+    pub device_id: String,
+    pub name: String,
+    pub os: String,
+    signing_key: SigningKey,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredIdentity {
+    name: String,
+    secret_key_b64: String,
+}
+
+impl DeviceIdentity {
+    /// Load an existing identity from `dir/identity.json`, or generate and persist a new one.
+    pub fn load_or_create(dir: &Path, preferred_name: Option<String>) -> Result<Self> {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create config dir {}", dir.display()))?;
+        let path = dir.join("identity.json");
+        if path.exists() {
+            let raw = fs::read_to_string(&path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            let stored: StoredIdentity = serde_json::from_str(&raw)
+                .with_context(|| format!("failed to parse {}", path.display()))?;
+            let bytes = B64
+                .decode(&stored.secret_key_b64)
+                .context("invalid base64 in identity secret key")?;
+            let key_bytes: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| anyhow!("identity secret key must be 32 bytes"))?;
+            let signing_key = SigningKey::from_bytes(&key_bytes);
+            let name = preferred_name.unwrap_or(stored.name);
+            return Ok(Self::from_key(name, signing_key));
+        }
+
+        let name = preferred_name.unwrap_or_else(default_device_name);
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let stored = StoredIdentity {
+            name: name.clone(),
+            secret_key_b64: B64.encode(signing_key.to_bytes()),
+        };
+        let json = serde_json::to_string_pretty(&stored)?;
+        fs::write(&path, json)
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(Self::from_key(name, signing_key))
+    }
+
+    /// Generate an ephemeral in-memory identity (useful for tests).
+    pub fn ephemeral(name: impl Into<String>) -> Self {
+        let signing_key = SigningKey::generate(&mut OsRng);
+        Self::from_key(name.into(), signing_key)
+    }
+
+    fn from_key(name: String, signing_key: SigningKey) -> Self {
+        let vk = signing_key.verifying_key();
+        let device_id = fingerprint_public_key(vk.as_bytes());
+        Self {
+            device_id,
+            name,
+            os: current_os().to_string(),
+            signing_key,
+        }
+    }
+
+    pub fn public_key_b64(&self) -> String {
+        B64.encode(self.signing_key.verifying_key().as_bytes())
+    }
+
+    pub fn sign(&self, message: &[u8]) -> String {
+        let sig: Signature = self.signing_key.sign(message);
+        B64.encode(sig.to_bytes())
+    }
+}
+
+pub fn fingerprint_public_key(pub_bytes: &[u8; 32]) -> String {
+    let digest = Sha256::digest(pub_bytes);
+    hex::encode(&digest[..8])
+}
+
+pub fn verify_signature(public_key_b64: &str, message: &[u8], signature_b64: &str) -> Result<()> {
+    let pk_bytes = B64
+        .decode(public_key_b64)
+        .context("invalid base64 public key")?;
+    let pk_arr: [u8; 32] = pk_bytes
+        .try_into()
+        .map_err(|_| anyhow!("public key must be 32 bytes"))?;
+    let vk = VerifyingKey::from_bytes(&pk_arr).context("invalid ed25519 public key")?;
+
+    let sig_bytes = B64
+        .decode(signature_b64)
+        .context("invalid base64 signature")?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| anyhow!("signature must be 64 bytes"))?;
+    let sig = Signature::from_bytes(&sig_arr);
+    vk.verify(message, &sig)
+        .map_err(|_| anyhow!("signature verification failed"))
+}
+
+pub fn verify_device_id_matches_key(device_id: &str, public_key_b64: &str) -> Result<()> {
+    let pk_bytes = B64
+        .decode(public_key_b64)
+        .context("invalid base64 public key")?;
+    let pk_arr: [u8; 32] = pk_bytes
+        .try_into()
+        .map_err(|_| anyhow!("public key must be 32 bytes"))?;
+    let expected = fingerprint_public_key(&pk_arr);
+    if expected != device_id {
+        return Err(anyhow!(
+            "device_id mismatch: expected {expected}, got {device_id}"
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustPolicy {
+    AutoAccept,
+    Prompt,
+    Block,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TrustedPeer {
+    pub device_id: String,
+    pub name: String,
+    pub public_key_b64: String,
+    pub policy: TrustPolicy,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TrustStore {
+    #[serde(skip)]
+    path: Option<PathBuf>,
+    pub peers: HashMap<String, TrustedPeer>,
+}
+
+impl TrustStore {
+    pub fn load_or_create(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join("trusted_peers.json");
+        if path.exists() {
+            let raw = fs::read_to_string(&path)?;
+            let mut store: Self = serde_json::from_str(&raw)?;
+            store.path = Some(path);
+            return Ok(store);
+        }
+        Ok(Self {
+            path: Some(path),
+            peers: HashMap::new(),
+        })
+    }
+
+    pub fn in_memory() -> Self {
+        Self::default()
+    }
+
+    pub fn policy_for(&self, device_id: &str) -> Option<TrustPolicy> {
+        self.peers.get(device_id).map(|p| p.policy)
+    }
+
+    pub fn set_peer(&mut self, peer: TrustedPeer) -> Result<()> {
+        self.peers.insert(peer.device_id.clone(), peer);
+        self.save()
+    }
+
+    fn save(&self) -> Result<()> {
+        if let Some(path) = &self.path {
+            let json = serde_json::to_string_pretty(self)?;
+            fs::write(path, json)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn default_config_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("taildrop")
+}
+
+pub fn default_download_dir() -> PathBuf {
+    dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Taildrop")
+}
+
+pub fn default_device_name() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| format!("taildrop-{}", current_os()))
+}
+
+pub fn current_os() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "linux"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macos"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "windows"
+    }
+    #[cfg(target_os = "android")]
+    {
+        "android"
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    )))]
+    {
+        "unknown"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_sign_and_verify_roundtrip() {
+        let id = DeviceIdentity::ephemeral("test-box");
+        let msg = b"hello taildrop";
+        let sig = id.sign(msg);
+        verify_signature(&id.public_key_b64(), msg, &sig).expect("valid signature");
+        verify_device_id_matches_key(&id.device_id, &id.public_key_b64())
+            .expect("matching device id");
+        assert!(verify_signature(&id.public_key_b64(), b"tampered", &sig).is_err());
+    }
+
+    #[test]
+    fn identity_persists_across_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = DeviceIdentity::load_or_create(tmp.path(), Some("alpha".into())).unwrap();
+        let b = DeviceIdentity::load_or_create(tmp.path(), None).unwrap();
+        assert_eq!(a.device_id, b.device_id);
+        assert_eq!(a.public_key_b64(), b.public_key_b64());
+        assert_eq!(b.name, "alpha");
+    }
+}

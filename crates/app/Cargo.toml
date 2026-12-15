@@ -1,0 +1,19 @@
+[package]
+name = "taildrop-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "taildrop-app"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+rune.workspace = true
+rune-notify.workspace = true
+taildrop-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

@@ -1,0 +1,263 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use reqwest::Client;
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+use tokio::net::TcpListener;
+use tokio::sync::{RwLock, broadcast};
+use tokio_util::io::ReaderStream;
+use tracing::{error, info, warn};
+use uuid::Uuid;
+
+use crate::PROTOCOL_VERSION;
+use crate::client::pull_offer_files;
+use crate::identity::{DeviceIdentity, TrustPolicy, TrustStore};
+use crate::protocol::{
+    DeviceInfo, DropEvent, OfferPayload, OfferRequest, OfferResponse, OfferStatus,
+};
+
+#[derive(Clone)]
+pub struct OutgoingFile {
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+#[derive(Clone)]
+pub struct ServerState {
+    pub identity: DeviceIdentity,
+    pub listen_port: u16,
+    pub tailscale_user_id: Arc<RwLock<Option<u64>>>,
+    pub download_dir: PathBuf,
+    pub auto_accept_default: bool,
+    pub trust_store: Arc<RwLock<TrustStore>>,
+    pub outgoing_files: Arc<RwLock<HashMap<(Uuid, String), OutgoingFile>>>,
+    pub pending_incoming: Arc<RwLock<HashMap<Uuid, OfferRequest>>>,
+    pub pending_outgoing: Arc<RwLock<Vec<OfferRequest>>>,
+    pub http_client: Client,
+    pub events: broadcast::Sender<DropEvent>,
+}
+
+impl ServerState {
+    pub fn spawn_pull(&self, offer: OfferRequest) {
+        let client = self.http_client.clone();
+        let download_dir = self.download_dir.clone();
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            match pull_offer_files(&client, &offer, &download_dir, &events).await {
+                Ok(saved_paths) => {
+                    let _ = events.send(DropEvent::TransferCompleted {
+                        offer_id: offer.offer_id,
+                        saved_paths,
+                    });
+                }
+                Err(err) => {
+                    error!(offer_id = %offer.offer_id, "file pull failed: {err:#}");
+                    let _ = events.send(DropEvent::TransferFailed {
+                        offer_id: offer.offer_id,
+                        error: err.to_string(),
+                    });
+                }
+            }
+        });
+    }
+}
+
+pub fn build_router(state: ServerState) -> Router {
+    Router::new()
+        .route("/v1/info", get(handle_info))
+        .route("/v1/offer", post(handle_offer))
+        .route("/v1/transfers/{offer_id}/{file_id}", get(handle_transfer))
+        .route("/v1/pending", get(handle_pending))
+        .with_state(state)
+}
+
+pub async fn start_server(
+    bind_addr: SocketAddr,
+    mut state: ServerState,
+) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    state.listen_port = local_addr.port();
+    let app = build_router(state);
+
+    let handle = tokio::spawn(async move {
+        info!(%local_addr, "taildrop P2P server listening");
+        if let Err(err) = axum::serve(listener, app).await {
+            error!("taildrop HTTP server exited with error: {err}");
+        }
+    });
+    Ok((local_addr, handle))
+}
+
+async fn handle_info(State(state): State<ServerState>) -> Json<DeviceInfo> {
+    let ts_user = *state.tailscale_user_id.read().await;
+    Json(DeviceInfo {
+        device_id: state.identity.device_id.clone(),
+        name: state.identity.name.clone(),
+        os: state.identity.os.clone(),
+        public_key_b64: state.identity.public_key_b64(),
+        protocol_version: PROTOCOL_VERSION.to_string(),
+        port: state.listen_port,
+        tailscale_user_id: ts_user,
+    })
+}
+
+async fn handle_offer(
+    State(state): State<ServerState>,
+    Json(offer): Json<OfferRequest>,
+) -> Response {
+    if let Err(err) = offer.verify() {
+        warn!("rejected invalid offer signature: {err}");
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(OfferResponse {
+                offer_id: offer.offer_id,
+                status: OfferStatus::Rejected,
+                message: Some(format!("invalid signature: {err}")),
+            }),
+        )
+            .into_response();
+    }
+
+    let policy = {
+        let store = state.trust_store.read().await;
+        store.policy_for(&offer.sender_device_id).unwrap_or(if state.auto_accept_default {
+            TrustPolicy::AutoAccept
+        } else {
+            TrustPolicy::Prompt
+        })
+    };
+
+    match policy {
+        TrustPolicy::Block => (
+            StatusCode::FORBIDDEN,
+            Json(OfferResponse {
+                offer_id: offer.offer_id,
+                status: OfferStatus::Rejected,
+                message: Some("sender is blocked".into()),
+            }),
+        )
+            .into_response(),
+        TrustPolicy::AutoAccept => {
+            let _ = state.events.send(DropEvent::OfferAutoAccepted(offer.clone()));
+            if matches!(offer.payload, OfferPayload::Files { .. }) {
+                state.spawn_pull(offer.clone());
+            }
+            (
+                StatusCode::OK,
+                Json(OfferResponse {
+                    offer_id: offer.offer_id,
+                    status: OfferStatus::Accepted,
+                    message: None,
+                }),
+            )
+                .into_response()
+        }
+        TrustPolicy::Prompt => {
+            state
+                .pending_incoming
+                .write()
+                .await
+                .insert(offer.offer_id, offer.clone());
+            let _ = state.events.send(DropEvent::OfferReceived(offer.clone()));
+            (
+                StatusCode::ACCEPTED,
+                Json(OfferResponse {
+                    offer_id: offer.offer_id,
+                    status: OfferStatus::Pending,
+                    message: Some("waiting for user approval".into()),
+                }),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn handle_transfer(
+    State(state): State<ServerState>,
+    AxumPath((offer_id, file_id)): AxumPath<(Uuid, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let entry = {
+        let map = state.outgoing_files.read().await;
+        map.get(&(offer_id, file_id)).cloned()
+    };
+    let Some(entry) = entry else {
+        return (StatusCode::NOT_FOUND, "transfer not found").into_response();
+    };
+
+    let mut file = match File::open(&entry.path).await {
+        Ok(f) => f,
+        Err(err) => {
+            error!("failed to open outgoing file {}: {err}", entry.path.display());
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to open file").into_response();
+        }
+    };
+
+    let total = entry.size;
+    let range_header = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| parse_byte_range(s, total));
+
+    if let Some((start, end)) = range_header {
+        if start >= total || start > end {
+            return (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(header::CONTENT_RANGE, format!("bytes */{total}"))],
+            )
+                .into_response();
+        }
+        if file.seek(SeekFrom::Start(start)).await.is_err() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "seek failed").into_response();
+        }
+        let len = end - start + 1;
+        let stream = ReaderStream::new(file.take(len));
+        let body = Body::from_stream(stream);
+        Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, len.to_string())
+            .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(body)
+            .unwrap()
+    } else {
+        let stream = ReaderStream::new(file);
+        let body = Body::from_stream(stream);
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, total.to_string())
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(body)
+            .unwrap()
+    }
+}
+
+async fn handle_pending(State(state): State<ServerState>) -> Json<Vec<OfferRequest>> {
+    let list = state.pending_outgoing.read().await.clone();
+    Json(list)
+}
+
+fn parse_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
+    let rest = header_val.strip_prefix("bytes=")?;
+    let first = rest.split(',').next()?.trim();
+    let (start_s, end_s) = first.split_once('-')?;
+    let start: u64 = start_s.parse().ok()?;
+    let end: u64 = if end_s.is_empty() {
+        total.saturating_sub(1)
+    } else {
+        end_s.parse::<u64>().ok()?.min(total.saturating_sub(1))
+    };
+    Some((start, end))
+}
