@@ -50,7 +50,7 @@ fn tray_icon() -> TrayIcon {
         .point_size(22.0, 22.0)
 }
 
-/// A rounded blue tile with a white upward arrow, supersampled for clean small-size edges.
+/// A rounded graphite tile with a near-white upward arrow, supersampled for clean small-size edges.
 fn render_icon(size: u32) -> Vec<u8> {
     const SAMPLES: u32 = 4;
     let mut pixels = vec![0u8; (size * size * 4) as usize];
@@ -97,17 +97,17 @@ fn sample(x: f32, y: f32) -> Option<(f32, f32, f32)> {
         return None;
     }
 
-    // White upward arrow: a rounded shaft plus a triangular head.
+    // Near-white upward arrow: a rounded shaft plus a triangular head.
     let shaft = inside_capsule(x, y, 0.5, 0.52, 0.5, 0.80, 0.085);
     let head = inside_triangle(x, y, (0.5, 0.195), (0.225, 0.555), (0.775, 0.555));
     if shaft || head {
-        return Some((255.0, 255.0, 255.0));
+        return Some((244.0, 244.0, 245.0));
     }
 
-    // Vertical sky-blue gradient.
+    // Vertical neutral graphite gradient.
     let t = ((y - y0) / (y1 - y0)).clamp(0.0, 1.0);
-    let top = (72.0, 152.0, 255.0);
-    let bottom = (32.0, 92.0, 232.0);
+    let top = (58.0, 58.0, 64.0);
+    let bottom = (24.0, 24.0, 28.0);
     let r = top.0 + (bottom.0 - top.0) * t;
     let g = top.1 + (bottom.1 - top.1) * t;
     let b = top.2 + (bottom.2 - top.2) * t;

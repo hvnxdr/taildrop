@@ -11,7 +11,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast;
 
 use crate::protocol::{
-    DeviceInfo, DropEvent, FileMeta, OfferPayload, OfferRequest, OfferResponse, TransferProgress,
+    DeviceInfo, DropEvent, FileMeta, GossipPeer, OfferPayload, OfferRequest, OfferResponse,
+    TransferProgress,
 };
 
 pub fn build_http_client() -> Client {
@@ -33,6 +34,23 @@ pub async fn probe_peer(client: &Client, addr: SocketAddr) -> Option<DeviceInfo>
         return None;
     }
     resp.json::<DeviceInfo>().await.ok()
+}
+
+/// Fetch the peer gossip list from `addr`'s `GET /v1/peers` endpoint.
+///
+/// Older peers that do not expose `/v1/peers` simply return `None`.
+pub async fn fetch_peer_gossip(client: &Client, addr: SocketAddr) -> Option<Vec<GossipPeer>> {
+    let url = format!("http://{addr}/v1/peers");
+    let resp = client
+        .get(&url)
+        .timeout(Duration::from_millis(1200))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Vec<GossipPeer>>().await.ok()
 }
 
 pub async fn send_offer(

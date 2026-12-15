@@ -1,196 +1,248 @@
-//! The AirDrop / Quick Share-style Taildrop window.
+//! The Taildrop desktop window — Split Inspector layout (hairline two-pane master-detail).
+//!
+//! Colour discipline: only device status dots carry colour. Every surface, hairline, label and
+//! control is neutral monochrome (zinc/graphite in dark mode, white/zinc in light mode).
 
-use rune::tok::{self, type_};
 use rune::{
-    Align, Color, Cursor, Cx, El, FileDialogOptions, LocalTime, ScrollSpec, TextCase, TextStyle,
-    Tx, col, el, row, text, text_input,
+    Align, Color, Cursor, Cx, El, FileDialogOptions, LineCap, LocalTime, ScrollSpec, Shape,
+    TextStyle, Tx, canvas, col, el, row, text, text_input,
 };
 use taildrop_core::protocol::format_bytes;
 use taildrop_core::{DropDirection, DropRecord, DropStatus, OfferPayload, PeerStatus};
 
-use crate::state::{self, Notice, NoticeKind, QuickPayload, State};
+use crate::state::{self, Notice, NoticeKind, State};
+
+/// Shared fixed heights for headers and footers so both horizontal hairlines
+/// align seamlessly across the sidebar and workspace panes.
+const HEADER_H: f32 = 56.0;
+const FOOTER_H: f32 = 56.0;
+const SIDEBAR_W: f32 = 220.0;
 
 #[derive(Clone, Copy)]
 struct Palette {
-    t: tok::Theme,
-    dark: bool,
-    accent: Color,
-    accent_solid: Color,
-    accent_hover: Color,
-    violet: Color,
-    success: Color,
-    warning: Color,
-    danger: Color,
-    sidebar: Color,
+    bg: Color,
+    bg_subtle: Color,
+    bg_selected: Color,
+    bg_hover: Color,
+    line: Color,
+    line_strong: Color,
+    ink: Color,
+    ink_2: Color,
+    ink_3: Color,
+    solid_bg: Color,
+    solid_ink: Color,
+    solid_hover: Color,
+    solid_press: Color,
+    track: Color,
+    fill: Color,
+    dot_ready: Color,
+    dot_online: Color,
+    dot_offline: Color,
+    dot_error: Color,
 }
 
 impl Palette {
     fn new(dark: bool) -> Self {
-        let t = tok::theme(dark);
-        let accent = tok::accent(0, dark);
-        let accent_solid = if dark {
-            rune::oklch(0.58, 0.17, 256.0)
+        let c = Color::srgb;
+        if dark {
+            Self {
+                bg: c(0x0e0e10),
+                bg_subtle: c(0x141417),
+                bg_selected: c(0x232329),
+                bg_hover: c(0x212126),
+                line: c(0x242429),
+                line_strong: c(0x34343c),
+                ink: c(0xf4f4f5),
+                ink_2: c(0xa1a1aa),
+                ink_3: c(0x71717a),
+                solid_bg: c(0xf4f4f5),
+                solid_ink: c(0x09090b),
+                solid_hover: c(0xe4e4e7),
+                solid_press: c(0xd4d4d8),
+                track: c(0x27272a),
+                fill: c(0xe4e4e7),
+                dot_ready: c(0x34d399),
+                dot_online: c(0xfbbf24),
+                dot_offline: c(0x52525b),
+                dot_error: c(0xf87171),
+            }
         } else {
-            rune::oklch(0.54, 0.19, 256.0)
-        };
-        let accent_hover = if dark {
-            rune::oklch(0.63, 0.17, 256.0)
-        } else {
-            rune::oklch(0.59, 0.19, 256.0)
-        };
-        let violet = if dark {
-            rune::oklch(0.72, 0.15, 300.0)
-        } else {
-            rune::oklch(0.55, 0.17, 298.0)
-        };
-        let success = if dark {
-            rune::oklch(0.77, 0.16, 152.0)
-        } else {
-            rune::oklch(0.55, 0.15, 150.0)
-        };
-        let warning = if dark {
-            rune::oklch(0.82, 0.14, 80.0)
-        } else {
-            rune::oklch(0.60, 0.14, 68.0)
-        };
-        let danger = if dark {
-            rune::oklch(0.72, 0.18, 25.0)
-        } else {
-            rune::oklch(0.55, 0.19, 25.0)
-        };
-        Self {
-            t,
-            dark,
-            accent,
-            accent_solid,
-            accent_hover,
-            violet,
-            success,
-            warning,
-            danger,
-            sidebar: t.bg.mix(t.card, 0.55),
+            Self {
+                bg: c(0xffffff),
+                bg_subtle: c(0xf7f7f8),
+                bg_selected: c(0xe7e7eb),
+                bg_hover: c(0xebebee),
+                line: c(0xe4e4e7),
+                line_strong: c(0xd4d4d8),
+                ink: c(0x18181b),
+                ink_2: c(0x52525b),
+                ink_3: c(0x8c8c96),
+                solid_bg: c(0x18181b),
+                solid_ink: c(0xfafafa),
+                solid_hover: c(0x27272a),
+                solid_press: c(0x3f3f46),
+                track: c(0xe4e4e7),
+                fill: c(0x18181b),
+                dot_ready: c(0x16a34a),
+                dot_online: c(0xd97706),
+                dot_offline: c(0xa1a1aa),
+                dot_error: c(0xdc2626),
+            }
         }
     }
-
-    fn tint(&self, color: Color, dark_alpha: f32, light_alpha: f32) -> Color {
-        color.alpha(if self.dark { dark_alpha } else { light_alpha })
-    }
-
-    fn accent_tint(&self) -> Color {
-        self.tint(self.accent, 0.16, 0.10)
-    }
-
-    fn avatar(&self, name: &str) -> Color {
-        let palette = [self.accent, self.violet, self.success, self.warning];
-        let hash = name
-            .bytes()
-            .fold(0usize, |acc, byte| acc.wrapping_mul(31).wrapping_add(byte as usize));
-        palette[hash % palette.len()]
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Tone {
-    Primary,
-    Soft,
-    Secondary,
 }
 
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let p = Palette::new(cx.system_dark());
-    col()
-        .key("taildrop")
-        .w_full()
-        .h_full()
-        .fill(p.t.bg)
-        .child(top_bar(s, p))
-        .children(s.notice.as_ref().map(|notice| notice_banner(notice, p)))
-        .child(
-            row()
-                .key("main")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(sidebar(s, p))
-                .child(right_column(s, p)),
-        )
+    let n = Palette::new(cx.system_dark());
+    if cx.window_width() >= 560.0 {
+        row()
+            .key("taildrop")
+            .w_full()
+            .h_full()
+            .fill(n.bg)
+            .child(sidebar(s, n))
+            .child(workspace(s, n))
+    } else {
+        mobile_view(s, cx, n)
+    }
 }
 
-fn top_bar(s: &State, p: Palette) -> El {
-    let t = p.t;
-    let endpoint = endpoint_line(s);
-    let (status_color, status_label) = if s.listening {
-        (p.success, "Listening")
-    } else if s.startup_error.is_some() {
-        (p.danger, "Offline")
-    } else {
-        (p.warning, "Starting…")
-    };
-    let refresh_label = if s.refreshing { "Refreshing…" } else { "Refresh" };
+// ---------------------------------------------------------------------------
+// Left sidebar rail
+// ---------------------------------------------------------------------------
 
-    row()
-        .key("top-bar")
-        .w_full()
-        .h(62.0)
-        .px(18.0)
-        .gap(12.0)
-        .center_y()
-        .fill(t.bg)
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.separator)
-        .child(
-            row()
-                .size(34.0, 34.0)
-                .radius(10.0)
-                .center()
-                .fill(p.accent_solid)
-                .child(text("T").font(TextStyle::new(17.0, 700.0)).color(Color::WHITE)),
+fn sidebar(s: &State, n: Palette) -> El {
+    let total = s.peers.len();
+    let ready = s.peers.iter().filter(|peer| peer.app_ready).count();
+    let peers: Vec<El> = if s.peers.is_empty() {
+        vec![peer_empty_state(s, n)]
+    } else {
+        s.peers
+            .iter()
+            .map(|peer| peer_row(peer, s.selected == Some(peer.addr), n))
+            .collect()
+    };
+
+    col()
+        .key("sidebar")
+        .w(SIDEBAR_W)
+        .h_full()
+        .min_h(0.0)
+        .fill(n.bg_subtle)
+        .border_sides([0.0, 1.0, 0.0, 0.0], n.line)
+        .child(sidebar_header(s, n))
+        .children(
+            s.add_peer_open
+                .then(|| add_peer_bar(s, n, "sidebar-add-peer", 8.0, 8.0, 32.0)),
         )
         .child(
-            col()
-                .gap(2.0)
-                .min_w(0.0)
-                .grow(1.0)
-                .child(text("Taildrop").font(TextStyle::new(16.0, 650.0)).color(t.text))
+            row()
+                .key("devices-section")
+                .w_full()
+                .px(14.0)
+                .pt(12.0)
+                .pb(6.0)
+                .justify_between()
+                .items_center()
+                .child(text("Devices").font(TextStyle::new(11.0, 500.0)).color(n.ink_3))
                 .child(
-                    row()
-                        .gap(6.0)
-                        .items_center()
-                        .min_w(0.0)
-                        .child(
-                            text(s.device_name.clone())
-                                .font(type_::LABEL)
-                                .color(t.text_secondary)
-                                .max_lines(1),
-                        )
-                        .child(el().size(3.0, 3.0).radius(1.5).fill(t.text_secondary.alpha(0.55)))
-                        .child(
-                            text(endpoint)
-                                .font(type_::MONO_CAPTION.mono())
-                                .color(t.text_secondary)
-                                .max_lines(1),
-                        ),
+                    text(format!("{ready}/{total}"))
+                        .font(TextStyle::new(11.0, 450.0).mono())
+                        .color(n.ink_3),
                 ),
         )
         .child(
-            row()
-                .h(28.0)
-                .px(10.0)
-                .gap(6.0)
-                .radius(14.0)
-                .center_y()
-                .fill(p.tint(status_color, 0.12, 0.10))
-                .border(1.0, p.tint(status_color, 0.26, 0.22))
-                .child(el().size(8.0, 8.0).radius(4.0).fill(status_color))
-                .child(text(status_label).font(type_::LABEL).color(status_color)),
+            col()
+                .key("peer-list")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .px(8.0)
+                .pb(8.0)
+                .gap(2.0)
+                .children(peers),
         )
-        .child(button(
-            "refresh-peers",
-            refresh_label,
-            p,
-            Tone::Secondary,
-            false,
-            |s: &mut State, _tx: &mut Tx| state::request_refresh(s),
-        ))
+        .child(sidebar_footer(s, n))
+}
+
+fn sidebar_header(s: &State, n: Palette) -> El {
+    let refresh_label = if s.refreshing { "Refreshing…" } else { "Refresh" };
+    row()
+        .key("sidebar-header")
+        .w_full()
+        .h(HEADER_H)
+        .pl(14.0)
+        .pr(8.0)
+        .justify_between()
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], n.line)
+        .child(
+            text("Taildrop")
+                .font(TextStyle::new(13.5, 600.0).tracking(-0.15))
+                .color(n.ink),
+        )
+        .child(
+            row()
+                .gap(2.0)
+                .items_center()
+                .child(icon_button(
+                    "add-peer-toggle",
+                    "Add peer",
+                    plus_icon(if s.add_peer_open { n.ink } else { n.ink_2 }, 15.0),
+                    n,
+                    IconTone::Ghost,
+                    28.0,
+                    6.0,
+                    |s: &mut State, _tx: &mut Tx| state::toggle_add_peer(s),
+                ))
+                .child(icon_button(
+                    "refresh-peers",
+                    refresh_label,
+                    refresh_icon(if s.refreshing { n.ink_3 } else { n.ink_2 }, 15.0),
+                    n,
+                    IconTone::Ghost,
+                    28.0,
+                    6.0,
+                    |s: &mut State, _tx: &mut Tx| state::request_refresh(s),
+                )),
+        )
+}
+
+fn sidebar_footer(s: &State, n: Palette) -> El {
+    let dot_color = if s.listening {
+        n.dot_ready
+    } else if s.startup_error.is_some() {
+        n.dot_error
+    } else {
+        n.dot_offline
+    };
+    col()
+        .key("sidebar-footer")
+        .w_full()
+        .h(FOOTER_H)
+        .px(14.0)
+        .justify_center()
+        .gap(3.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], n.line)
+        .child(
+            row()
+                .items_center()
+                .gap(6.0)
+                .child(dot(dot_color, 6.0))
+                .child(
+                    text(s.device_name.clone())
+                        .font(TextStyle::new(12.0, 550.0))
+                        .color(n.ink)
+                        .max_lines(1),
+                ),
+        )
+        .child(
+            text(endpoint_line(s))
+                .font(TextStyle::new(11.0, 450.0).mono())
+                .color(n.ink_3)
+                .max_lines(1),
+        )
 }
 
 fn endpoint_line(s: &State) -> String {
@@ -211,176 +263,35 @@ fn endpoint_line(s: &State) -> String {
     }
 }
 
-fn notice_banner(notice: &Notice, p: Palette) -> El {
-    let t = p.t;
-    let color = match notice.kind {
-        NoticeKind::Info => p.accent,
-        NoticeKind::Success => p.success,
-        NoticeKind::Error => p.danger,
-    };
-    let glyph = match notice.kind {
-        NoticeKind::Info => "i",
-        NoticeKind::Success => "✓",
-        NoticeKind::Error => "!",
-    };
-    row()
-        .key("notice")
-        .w_full()
-        .px(18.0)
-        .py(8.0)
-        .gap(8.0)
-        .items_center()
-        .fill(p.tint(color, 0.12, 0.08))
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.tint(color, 0.18, 0.16))
-        .child(
-            row()
-                .size(18.0, 18.0)
-                .radius(9.0)
-                .center()
-                .fill(color)
-                .child(text(glyph).font(TextStyle::new(10.5, 700.0)).color(Color::WHITE)),
-        )
-        .child(text(notice.text.clone()).font(type_::LABEL).color(t.text).max_lines(2))
-}
-
-fn sidebar(s: &State, p: Palette) -> El {
-    let t = p.t;
-    let count = s.peers.len().to_string();
-    let peers: Vec<El> = if s.peers.is_empty() {
-        vec![peer_empty_state(s, p)]
-    } else {
-        s.peers
-            .iter()
-            .map(|peer| peer_row(peer, s.selected == Some(peer.addr), p))
-            .collect()
-    };
-
-    col()
-        .key("sidebar")
-        .w(242.0)
-        .h_full()
-        .min_h(0.0)
-        .fill(p.sidebar)
-        .border_sides([0.0, 1.0, 0.0, 0.0], t.separator)
-        .px(12.0)
-        .py(14.0)
-        .gap(10.0)
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .px(4.0)
-                .child(
-                    text("Nearby Peers")
-                        .font(TextStyle::new(11.5, 650.0))
-                        .color(t.text_secondary)
-                        .text_case(TextCase::Uppercase),
-                )
-                .child(
-                    row()
-                        .h(20.0)
-                        .px(7.0)
-                        .radius(10.0)
-                        .center()
-                        .fill(t.control_off)
-                        .child(text(count).font(TextStyle::new(11.0, 600.0)).color(t.text_secondary)),
-                ),
-        )
-        .child(
-            col()
-                .key("peer-list")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .gap(6.0)
-                .children(peers),
-        )
-        .child(
-            row()
-                .w_full()
-                .px(4.0)
-                .gap(6.0)
-                .items_center()
-                .child(el().size(6.0, 6.0).radius(3.0).fill(p.accent.alpha(0.8)))
-                .child(
-                    text("Peer-to-peer over your tailnet")
-                        .font(TextStyle::new(10.5, 450.0))
-                        .color(t.text_secondary.alpha(0.85)),
-                ),
-        )
-}
-
-fn peer_empty_state(s: &State, p: Palette) -> El {
-    let t = p.t;
+fn peer_empty_state(s: &State, n: Palette) -> El {
     let title = if s.refreshing {
         "Scanning your tailnet…"
     } else {
-        "No nearby peers yet"
+        "No devices yet"
     };
     col()
         .key("peers-empty")
         .w_full()
-        .pt(22.0)
-        .pb(10.0)
         .px(6.0)
-        .center()
-        .gap(8.0)
-        .child(
-            row()
-                .size(42.0, 42.0)
-                .radius(21.0)
-                .center()
-                .fill(p.accent_tint())
-                .border(1.0, p.tint(p.accent, 0.25, 0.20))
-                .child(text("T").font(TextStyle::new(16.0, 650.0)).color(p.accent)),
-        )
-        .child(text(title).font(TextStyle::new(13.0, 600.0)).color(t.text).align(Align::Center))
+        .pt(16.0)
+        .gap(6.0)
+        .child(text(title).font(TextStyle::new(12.5, 550.0)).color(n.ink))
         .child(
             text("Make sure Tailscale is connected and Taildrop is running on your other devices.")
                 .font(TextStyle::new(11.5, 450.0))
-                .color(t.text_secondary)
-                .align(Align::Center)
+                .color(n.ink_3)
                 .wrap()
                 .w_full(),
         )
-        .child(button(
-            "scan-again",
-            if s.refreshing { "Refreshing…" } else { "Refresh Peers" },
-            p,
-            Tone::Soft,
-            true,
-            |s: &mut State, _tx: &mut Tx| state::request_refresh(s),
-        ))
 }
 
-fn peer_row(peer: &PeerStatus, selected: bool, p: Palette) -> El {
-    let t = p.t;
+fn peer_row(peer: &PeerStatus, selected: bool, n: Palette) -> El {
     let addr = peer.addr;
-    let (status_color, status_label) = if peer.app_ready {
-        (p.success, "Ready")
-    } else if peer.online {
-        (p.warning, "Online")
-    } else {
-        (t.text_secondary.alpha(0.65), "Offline")
-    };
-    let avatar = p.avatar(&peer.name);
+    let (status_color, _) = peer_status(peer, n);
     let os = os_label(&peer.os);
-    let initial = peer
-        .name
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().collect::<String>())
-        .unwrap_or_else(|| "?".into());
     let label = format!("Select {} ({os})", peer.name);
-    let fill = if selected { p.accent_tint() } else { t.card };
-    let border_width = if selected { 1.5 } else { 1.0 };
-    let border_color = if selected {
-        p.tint(p.accent, 0.70, 0.60)
-    } else {
-        t.card_border
-    };
+    let fill = if selected { n.bg_selected } else { Color::TRANSPARENT };
+    let hover_fill = if selected { n.bg_selected } else { n.bg_hover };
 
     row()
         .key(format!("peer-{addr}"))
@@ -389,15 +300,15 @@ fn peer_row(peer: &PeerStatus, selected: bool, p: Palette) -> El {
         .focusable(true)
         .cursor(Cursor::Pointer)
         .w_full()
-        .h(56.0)
-        .px(9.0)
-        .gap(9.0)
-        .center_y()
-        .radius(12.0)
+        .h(32.0)
+        .px(8.0)
+        .gap(8.0)
+        .items_center()
+        .justify_between()
+        .radius(7.0)
         .fill(fill)
-        .border(border_width, border_color)
-        .hover(t.hover)
-        .press(t.press)
+        .hover_fill(hover_fill)
+        .press_fill(n.bg_selected)
         .on_press(move |s: &mut State| {
             s.selected = Some(addr);
             if s.notice.as_ref().is_some_and(|notice| notice.kind == NoticeKind::Error) {
@@ -406,132 +317,49 @@ fn peer_row(peer: &PeerStatus, selected: bool, p: Palette) -> El {
         })
         .child(
             row()
-                .size(34.0, 34.0)
-                .radius(10.0)
-                .center()
-                .fill(p.tint(avatar, 0.20, 0.15))
-                .border(1.0, p.tint(avatar, 0.32, 0.28))
-                .child(text(initial).font(TextStyle::new(14.0, 650.0)).color(avatar)),
+                .gap(8.0)
+                .items_center()
+                .min_w(0.0)
+                .grow(1.0)
+                .child(dot(status_color, 6.0))
+                .child(
+                    text(peer.name.clone())
+                        .font(TextStyle::new(12.5, 500.0))
+                        .color(if selected { n.ink } else { n.ink_2 })
+                        .max_lines(1)
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
         )
         .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(4.0)
-                .child(
-                    row()
-                        .items_center()
-                        .gap(6.0)
-                        .child(
-                            text(peer.name.clone())
-                                .font(TextStyle::new(12.5, 600.0))
-                                .color(t.text)
-                                .max_lines(1)
-                                .grow(1.0)
-                                .min_w(0.0),
-                        )
-                        .children(selected.then(|| el().size(7.0, 7.0).radius(3.5).fill(p.accent))),
-                )
-                .child(
-                    row()
-                        .items_center()
-                        .gap(5.0)
-                        .child(el().size(6.0, 6.0).radius(3.0).fill(status_color))
-                        .child(
-                            text(status_label)
-                                .font(TextStyle::new(10.5, 550.0))
-                                .color(status_color),
-                        )
-                        .child(el().size(2.0, 2.0).radius(1.0).fill(t.text_secondary.alpha(0.45)))
-                        .child(
-                            row()
-                                .h(17.0)
-                                .px(5.0)
-                                .radius(5.0)
-                                .center_y()
-                                .fill(t.control_off)
-                                .child(
-                                    text(os)
-                                        .font(TextStyle::new(9.5, 600.0))
-                                        .color(t.text_secondary),
-                                ),
-                        ),
-                ),
+            text(os)
+                .font(TextStyle::new(11.0, 450.0))
+                .color(n.ink_3)
+                .max_lines(1),
         )
 }
 
-fn right_column(s: &State, p: Palette) -> El {
-    let activity: Vec<El> = if s.records.is_empty() {
-        vec![activity_empty_state(p)]
+// ---------------------------------------------------------------------------
+// Right workspace
+// ---------------------------------------------------------------------------
+
+fn workspace(s: &State, n: Palette) -> El {
+    let feed: Vec<El> = if s.records.is_empty() {
+        vec![feed_empty_state(s, n)]
     } else {
-        s.records.iter().map(|record| activity_row(record, p)).collect()
+        s.records
+            .iter()
+            .map(|record| feed_row(record, n, 20.0, 20.0))
+            .collect()
     };
 
-    col()
-        .key("right")
+    let mut pane = col()
+        .key("workspace")
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
         .h_full()
-        .px(18.0)
-        .py(14.0)
-        .gap(10.0)
-        .child(drop_zone(s, p))
-        .child(quick_send_bar(s, p))
-        .child(activity_header(s, p))
-        .child(
-            col()
-                .key("activity-list")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .gap(7.0)
-                .children(activity),
-        )
-}
-
-fn drop_zone(s: &State, p: Palette) -> El {
-    let t = p.t;
-    let target = s.selected_peer();
-    let hover = s.drop_hover;
-    let ready = target.is_some_and(|peer| peer.app_ready);
-    let title = if hover {
-        match target {
-            Some(peer) if peer.app_ready => format!("Release to send to {}", peer.name),
-            Some(peer) => format!("{} isn't ready yet", peer.name),
-            None => "Select a peer first".to_string(),
-        }
-    } else {
-        "Drop files here to send".to_string()
-    };
-    let subtitle = match target {
-        Some(peer) if peer.app_ready => "They'll transfer directly, peer to peer".to_string(),
-        Some(peer) => format!("{} is listed, but Taildrop isn't running there", peer.name),
-        None => "Pick a nearby peer on the left, then drop files".to_string(),
-    };
-    let fill = if hover {
-        p.tint(p.accent, 0.18, 0.10)
-    } else if ready {
-        t.card.mix(p.accent, if p.dark { 0.03 } else { 0.025 })
-    } else {
-        t.card
-    };
-    let border_color = if hover { p.accent } else { t.card_border };
-    let border_width = if hover { 2.0 } else { 1.0 };
-    let icon_color = if hover || ready { p.accent } else { t.text_secondary };
-
-    let mut zone = row()
-        .key("drop-zone")
-        .w_full()
-        .h(100.0)
-        .px(16.0)
-        .py(12.0)
-        .gap(13.0)
-        .center_y()
-        .radius(16.0)
-        .fill(fill)
-        .border(border_width, border_color)
+        .fill(n.bg)
         .on_drop_files(|s: &mut State, files, _tx: &mut Tx| {
             s.drop_hover = false;
             state::send_files(s, files.to_vec());
@@ -539,254 +367,306 @@ fn drop_zone(s: &State, p: Palette) -> El {
         .on_drop_hover(|s: &mut State, over, _tx: &mut Tx| {
             s.drop_hover = over;
         })
-        .child(
-            row()
-                .size(42.0, 42.0)
-                .radius(21.0)
-                .center()
-                .fill(p.tint(icon_color, 0.16, 0.11))
-                .border(1.0, p.tint(icon_color, 0.28, 0.22))
-                .child(text("↑").font(TextStyle::new(19.0, 650.0)).color(icon_color)),
+        .child(workspace_header(s, n))
+        .children(
+            s.notice
+                .as_ref()
+                .map(|notice| notice_banner(notice, n, 20.0, 20.0)),
         )
         .child(
             col()
+                .key("feed")
+                .w_full()
                 .grow(1.0)
-                .min_w(0.0)
-                .gap(3.0)
-                .child(text(title).font(TextStyle::new(13.5, 600.0)).color(t.text).max_lines(1))
-                .child(
-                    text(subtitle)
-                        .font(TextStyle::new(11.5, 450.0))
-                        .color(t.text_secondary)
-                        .max_lines(1),
-                ),
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .children(feed),
         )
-        .child(button(
-            "choose-files",
-            "Choose Files…",
-            p,
-            Tone::Secondary,
-            false,
-            |_s: &mut State, tx: &mut Tx| {
-                tx.open_files(
-                    FileDialogOptions {
-                        title: "Choose files to send".into(),
-                        ..Default::default()
-                    },
-                    |s: &mut State, result, _tx: &mut Tx| match result {
-                        Ok(Some(paths)) if !paths.is_empty() => state::send_files(s, paths),
-                        Ok(Some(_)) | Ok(None) => {}
-                        Err(err) => {
-                            s.notice = Some(Notice::error(format!(
-                                "Couldn't open the file picker: {err}"
-                            )));
-                        }
-                    },
-                );
-            },
-        ));
+        .child(composer(s, n));
 
-    if !hover {
-        zone = zone.border_dash(5.0, 4.0);
+    if s.drop_hover {
+        pane = pane.child(drop_overlay(s, n));
     }
-    zone
+    pane
 }
 
-fn quick_send_bar(s: &State, p: Palette) -> El {
-    let t = p.t;
-    let input = s.quick_send.text.trim();
-    let hint = if input.is_empty() {
-        "Links open on the other device; anything else arrives as a message.".to_string()
-    } else {
-        match state::classify_quick(input) {
-            QuickPayload::Link(_) => "Detected a link — it'll open in their browser.".to_string(),
-            QuickPayload::Text(_) => "Detected text — it'll arrive as a message.".to_string(),
+fn workspace_header(s: &State, n: Palette) -> El {
+    let (title, subtitle, status_dot) = match s.selected_peer() {
+        Some(peer) => {
+            let (status_color, status_label) = peer_status(peer, n);
+            let subtitle = if peer.dns_name.is_empty() {
+                status_label.to_string()
+            } else {
+                format!("{} · {}", peer.dns_name, status_label)
+            };
+            (peer.name.clone(), subtitle, Some(dot(status_color, 6.0)))
         }
-    };
-    let hint_color = if input.is_empty() {
-        t.text_secondary.alpha(0.55)
-    } else {
-        p.accent
+        None => (
+            "No device selected".to_string(),
+            if s.peers.is_empty() {
+                "No devices found".to_string()
+            } else {
+                "Pick a device on the left".to_string()
+            },
+            None,
+        ),
     };
 
-    col()
-        .key("quick-send")
+    row()
+        .key("workspace-header")
         .w_full()
-        .px(11.0)
-        .py(9.0)
-        .gap(6.0)
-        .radius(14.0)
-        .fill(t.card)
-        .border(1.0, t.card_border)
+        .h(HEADER_H)
+        .px(20.0)
+        .gap(12.0)
+        .items_center()
+        .justify_between()
+        .border_sides([0.0, 0.0, 1.0, 0.0], n.line)
         .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
+            col()
+                .gap(2.0)
+                .min_w(0.0)
+                .grow(1.0)
+                .child(
+                    text(title)
+                        .font(TextStyle::new(14.0, 600.0).tracking(-0.15))
+                        .color(n.ink)
+                        .max_lines(1),
+                )
                 .child(
                     row()
-                        .key("quick-input-wrap")
-                        .grow(1.0)
+                        .gap(6.0)
+                        .items_center()
                         .min_w(0.0)
-                        .h(34.0)
-                        .px(10.0)
-                        .radius(9.0)
-                        .fill(t.bg)
-                        .border(1.0, t.separator)
-                        .center_y()
+                        .children(status_dot)
                         .child(
-                            text_input(&s.quick_send, type_::BODY)
-                                .key("quick-input")
-                                .label("Link or message")
-                                .placeholder("Paste a link or type a quick message…", t.text_secondary.alpha(0.65))
-                                .color(t.text)
-                                .single_line()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .on_edit(|s: &mut State| &mut s.quick_send)
-                                .on_submit(|s: &mut State, _tx: &mut Tx| state::send_quick(s)),
+                            text(subtitle)
+                                .font(TextStyle::new(11.5, 450.0).mono())
+                                .color(n.ink_3)
+                                .max_lines(1)
+                                .grow(1.2)
+                                .min_w(0.0),
                         ),
-                )
-                .child(button(
-                    "quick-send-button",
-                    "Send Link / Text",
-                    p,
-                    Tone::Primary,
-                    false,
-                    |s: &mut State, _tx: &mut Tx| state::send_quick(s),
-                )),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .items_center()
-                .px(2.0)
-                .child(el().size(5.0, 5.0).radius(2.5).fill(hint_color))
-                .child(
-                    text(hint)
-                        .key("quick-hint")
-                        .font(TextStyle::new(10.5, 450.0))
-                        .color(hint_color)
-                        .max_lines(1),
                 ),
         )
 }
 
-fn activity_header(s: &State, p: Palette) -> El {
-    let t = p.t;
+fn notice_banner(notice: &Notice, n: Palette, pad_left: f32, pad_right: f32) -> El {
+    let glyph = match notice.kind {
+        NoticeKind::Info => "i",
+        NoticeKind::Success => "✓",
+        NoticeKind::Error => "!",
+    };
     row()
-        .key("activity-header")
+        .key("notice")
         .w_full()
-        .justify_between()
+        .pl(pad_left)
+        .pr(pad_right)
+        .py(8.0)
+        .gap(8.0)
+        .items_center()
+        .fill(n.bg_subtle)
+        .border_sides([0.0, 0.0, 1.0, 0.0], n.line)
+        .child(
+            row()
+                .size(16.0, 16.0)
+                .radius(8.0)
+                .center()
+                .border(1.0, n.line_strong)
+                .child(text(glyph).font(TextStyle::new(9.5, 700.0)).color(n.ink_2)),
+        )
+        .child(
+            text(notice.text.clone())
+                .font(TextStyle::new(12.0, 450.0))
+                .color(n.ink)
+                .max_lines(2),
+        )
+}
+
+fn feed_empty_state(s: &State, n: Palette) -> El {
+    let hint = match s.selected_peer() {
+        Some(peer) if peer.app_ready => format!(
+            "Drop files anywhere in this pane, or send a link or note to {}.",
+            peer.name
+        ),
+        Some(peer) => format!("{} is listed, but Taildrop isn't running there yet.", peer.name),
+        None => "Pick a device on the left to start sending.".to_string(),
+    };
+    col()
+        .key("feed-empty")
+        .w_full()
+        .px(20.0)
+        .pt(40.0)
+        .gap(6.0)
         .items_center()
         .child(
-            row()
-                .items_center()
-                .gap(7.0)
-                .child(text("Activity & Inbox").font(TextStyle::new(13.5, 650.0)).color(t.text))
-                .children((!s.records.is_empty()).then(|| {
-                    row()
-                        .h(20.0)
-                        .px(7.0)
-                        .radius(10.0)
-                        .center()
-                        .fill(t.control_off)
-                        .child(
-                            text(s.records.len().to_string())
-                                .font(TextStyle::new(10.5, 600.0))
-                                .color(t.text_secondary),
-                        )
-                })),
+            text("No transfers yet")
+                .font(TextStyle::new(13.0, 550.0))
+                .color(n.ink_2)
+                .align(Align::Center),
         )
         .child(
-            text("Incoming & outgoing")
-                .font(TextStyle::new(11.0, 450.0))
-                .color(t.text_secondary.alpha(0.8)),
-        )
-}
-
-fn activity_empty_state(p: Palette) -> El {
-    let t = p.t;
-    col()
-        .key("activity-empty")
-        .w_full()
-        .pt(26.0)
-        .pb(12.0)
-        .px(16.0)
-        .center()
-        .gap(6.0)
-        .child(
-            row()
-                .size(40.0, 40.0)
-                .radius(20.0)
-                .center()
-                .fill(t.control_off)
-                .child(text("↓").font(TextStyle::new(17.0, 600.0)).color(t.text_secondary)),
-        )
-        .child(text("Nothing here yet").font(TextStyle::new(13.0, 600.0)).color(t.text))
-        .child(
-            text("Files, links and messages you send or receive will appear here.")
-                .font(TextStyle::new(11.5, 450.0))
-                .color(t.text_secondary)
+            text(hint)
+                .font(TextStyle::new(12.0, 450.0))
+                .color(n.ink_3)
                 .align(Align::Center)
                 .wrap()
                 .w_full(),
         )
 }
 
-fn activity_row(record: &DropRecord, p: Palette) -> El {
-    let t = p.t;
+fn feed_row(record: &DropRecord, n: Palette, pad_left: f32, pad_right: f32) -> El {
     let incoming = record.direction == DropDirection::Incoming;
-    let (dir_color, arrow, dir_word) = if incoming {
-        (p.success, "↓", "From")
-    } else {
-        (p.accent, "↑", "To")
-    };
-    let (status_label, status_color) = status_badge(record, p);
-    let summary = record.payload.summary();
-    let time = format_clock(record.timestamp_unix);
-    let pending = incoming && matches!(record.status, DropStatus::PendingApproval);
+    let (arrow, dir_word) = if incoming { ("↓", "From") } else { ("↑", "To") };
+    let offer_key = format!("record-{}", record.offer_id);
+    let title = payload_title(&record.payload);
+    let meta_line = format!("{dir_word} {} · {}", record.peer_name, payload_meta(record));
+    let pending = matches!(record.status, DropStatus::PendingApproval);
     let progress = match &record.status {
         DropStatus::Transferring { transferred, total } => Some((*transferred, *total)),
         _ => None,
     };
-    let offer_key = format!("record-{}", record.offer_id);
+    let saved_files = matches!(record.status, DropStatus::Completed) && !record.saved_paths.is_empty();
 
-    let mut details = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(4.0)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(6.0)
-                .child(
-                    text(format!("{dir_word} {}", record.peer_name))
-                        .font(TextStyle::new(12.5, 600.0))
-                        .color(t.text)
-                        .max_lines(1)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(badge(status_label, status_color, p)),
+    let right = if pending && incoming {
+        let offer_id = record.offer_id;
+        row()
+            .gap(6.0)
+            .items_center()
+            .child(solid_button(
+                format!("{offer_key}/accept"),
+                "Accept",
+                n,
+                move |s: &mut State, _tx: &mut Tx| state::accept_offer(s, offer_id),
+            ))
+            .child(icon_button(
+                format!("{offer_key}/decline"),
+                "Decline",
+                close_icon(n.ink_2, 14.0),
+                n,
+                IconTone::Ghost,
+                28.0,
+                6.0,
+                move |s: &mut State, _tx: &mut Tx| state::decline_offer(s, offer_id),
+            ))
+    } else if let Some((transferred, total)) = progress {
+        let pct = if total > 0 {
+            ((transferred as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as u32
+        } else {
+            100
+        };
+        row().items_center().child(
+            text(format!("{pct}%"))
+                .font(TextStyle::new(11.5, 500.0).mono())
+                .color(n.ink_2),
         )
+    } else if saved_files {
+        let open_paths = record.saved_paths.clone();
+        let reveal_path = record.saved_paths[0].clone();
+        row()
+            .gap(2.0)
+            .items_center()
+            .mr(-4.0)
+            .child(icon_button(
+                format!("{offer_key}/open"),
+                "Open",
+                external_link_icon(n.ink_2, 15.0),
+                n,
+                IconTone::Ghost,
+                26.0,
+                6.0,
+                move |s: &mut State, tx: &mut Tx| {
+                    for path in &open_paths {
+                        if let Err(err) = tx.open_path(path) {
+                            s.notice =
+                                Some(Notice::error(format!("Couldn't open the file: {err}")));
+                            break;
+                        }
+                    }
+                },
+            ))
+            .child(icon_button(
+                format!("{offer_key}/reveal"),
+                "Reveal in folder",
+                folder_icon(n.ink_2, 15.0),
+                n,
+                IconTone::Ghost,
+                26.0,
+                6.0,
+                move |s: &mut State, tx: &mut Tx| {
+                    if let Err(err) = tx.reveal_path(&reveal_path) {
+                        s.notice = Some(Notice::error(format!("Couldn't reveal the file: {err}")));
+                    }
+                },
+            ))
+    } else {
+        let status_label = match &record.status {
+            DropStatus::PendingApproval => Some("Awaiting approval"),
+            DropStatus::Rejected => Some("Declined"),
+            DropStatus::Failed(_) => Some("Failed"),
+            DropStatus::Completed | DropStatus::Transferring { .. } => None,
+        };
+        row()
+            .gap(8.0)
+            .items_center()
+            .children(status_label.map(|label| {
+                text(label)
+                    .font(TextStyle::new(11.5, 450.0))
+                    .color(n.ink_2)
+            }))
+            .child(
+                text(format_clock(record.timestamp_unix))
+                    .font(TextStyle::new(11.5, 450.0).mono())
+                    .color(n.ink_3),
+            )
+    };
+
+    let body = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(12.0)
         .child(
             row()
-                .w_full()
+                .gap(10.0)
                 .items_center()
-                .gap(8.0)
+                .min_w(0.0)
+                .grow(1.0)
                 .child(
-                    text(summary)
-                        .font(TextStyle::new(11.5, 450.0))
-                        .color(t.text_secondary)
-                        .max_lines(1)
-                        .grow(1.0)
-                        .min_w(0.0),
+                    row()
+                        .w(16.0)
+                        .center()
+                        .child(text(arrow).font(TextStyle::new(12.5, 500.0)).color(n.ink_3)),
                 )
-                .child(text(time).font(TextStyle::new(10.0, 450.0)).color(t.text_secondary.alpha(0.7))),
-        );
+                .child(
+                    col()
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .gap(2.0)
+                        .child(
+                            text(title)
+                                .font(TextStyle::new(13.0, 500.0))
+                                .color(n.ink)
+                                .max_lines(1),
+                        )
+                        .child(
+                            text(meta_line)
+                                .font(TextStyle::new(11.5, 450.0))
+                                .color(n.ink_3)
+                                .max_lines(1),
+                        ),
+                ),
+        )
+        .child(right);
+
+    let mut item = col()
+        .key(offer_key)
+        .w_full()
+        .pl(pad_left)
+        .pr(pad_right)
+        .py(12.0)
+        .gap(8.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], n.line)
+        .child(body);
 
     if let Some((transferred, total)) = progress {
         let ratio = if total > 0 {
@@ -794,212 +674,700 @@ fn activity_row(record: &DropRecord, p: Palette) -> El {
         } else {
             1.0
         };
-        details = details.child(
+        item = item.child(
             row()
                 .w_full()
-                .items_center()
-                .gap(8.0)
-                .child(
-                    row()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .h(4.0)
-                        .radius(2.0)
-                        .fill(t.control_track)
-                        .child(row().w_frac(ratio).h(4.0).radius(2.0).fill(p.accent)),
-                )
-                .child(
-                    text(format!(
-                        "{} / {}",
-                        format_bytes(transferred),
-                        format_bytes(total)
-                    ))
-                    .font(TextStyle::new(10.0, 450.0))
-                    .color(t.text_secondary),
-                ),
+                .h(2.0)
+                .radius(1.0)
+                .fill(n.track)
+                .child(row().w_frac(ratio).h(2.0).radius(1.0).fill(n.fill)),
         );
     }
+    item
+}
 
-    if pending {
-        let offer_id = record.offer_id;
-        let accept_key = format!("{offer_key}/accept");
-        let decline_key = format!("{offer_key}/decline");
-        details = details.child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .items_center()
-                .child(button(
-                    accept_key,
-                    "Accept",
-                    p,
-                    Tone::Primary,
-                    true,
-                    move |s: &mut State, _tx: &mut Tx| state::accept_offer(s, offer_id),
-                ))
-                .child(button(
-                    decline_key,
-                    "Decline",
-                    p,
-                    Tone::Secondary,
-                    true,
-                    move |s: &mut State, _tx: &mut Tx| state::decline_offer(s, offer_id),
-                )),
-        );
-    } else if !record.saved_paths.is_empty() {
-        let open_paths = record.saved_paths.clone();
-        let reveal_path = record.saved_paths[0].clone();
-        let open_key = format!("{offer_key}/open");
-        let reveal_key = format!("{offer_key}/reveal");
-        details = details.child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .items_center()
-                .child(button(
-                    open_key,
-                    "Open",
-                    p,
-                    Tone::Soft,
-                    true,
-                    move |s: &mut State, tx: &mut Tx| {
-                        for path in &open_paths {
-                            if let Err(err) = tx.open_path(path) {
-                                s.notice = Some(Notice::error(format!(
-                                    "Couldn't open the file: {err}"
-                                )));
-                                break;
-                            }
-                        }
-                    },
-                ))
-                .child(button(
-                    reveal_key,
-                    "Reveal",
-                    p,
-                    Tone::Secondary,
-                    true,
-                    move |s: &mut State, tx: &mut Tx| {
-                        if let Err(err) = tx.reveal_path(&reveal_path) {
-                            s.notice = Some(Notice::error(format!(
-                                "Couldn't reveal the file: {err}"
-                            )));
-                        }
-                    },
-                )),
-        );
+fn payload_title(payload: &OfferPayload) -> String {
+    match payload {
+        OfferPayload::Files { files } => match files.as_slice() {
+            [] => "Files".into(),
+            [file] => file.name.clone(),
+            [first, rest @ ..] => format!("{} + {} more", first.name, rest.len()),
+        },
+        OfferPayload::Link { url, title } => title
+            .clone()
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| url.clone()),
+        OfferPayload::Text { text } => text.replace('\n', " "),
     }
+}
+
+fn payload_meta(record: &DropRecord) -> String {
+    match (&record.payload, &record.status) {
+        (OfferPayload::Files { .. }, DropStatus::Transferring { transferred, total }) => {
+            format!("{} / {}", format_bytes(*transferred), format_bytes(*total))
+        }
+        (OfferPayload::Files { files }, _) => {
+            let total: u64 = files.iter().map(|file| file.size).sum();
+            format_bytes(total)
+        }
+        (OfferPayload::Link { .. }, _) => "Link".into(),
+        (OfferPayload::Text { .. }, _) => "Text".into(),
+    }
+}
+
+fn composer(s: &State, n: Palette) -> El {
+    let placeholder = match s.selected_peer() {
+        Some(peer) => format!("Drop files anywhere, or send a link / note to {}...", peer.name),
+        None => "Drop files anywhere, or send a link / note...".to_string(),
+    };
 
     row()
-        .key(offer_key)
+        .key("composer")
         .w_full()
-        .px(10.0)
-        .py(9.0)
-        .gap(10.0)
-        .items_start()
-        .radius(12.0)
-        .fill(t.card)
-        .border(1.0, t.card_border)
+        .h(FOOTER_H)
+        .px(16.0)
+        .gap(8.0)
+        .items_center()
+        .fill(n.bg_subtle)
+        .border_sides([1.0, 0.0, 0.0, 0.0], n.line)
         .child(
             row()
-                .size(30.0, 30.0)
-                .radius(9.0)
-                .center()
-                .fill(p.tint(dir_color, 0.16, 0.11))
-                .border(1.0, p.tint(dir_color, 0.28, 0.22))
-                .child(text(arrow).font(TextStyle::new(14.0, 700.0)).color(dir_color)),
+                .key("quick-input-wrap")
+                .grow(1.0)
+                .min_w(0.0)
+                .h(34.0)
+                .pl(1.0)
+                .pr(10.0)
+                .gap(4.0)
+                .radius(7.0)
+                .fill(n.bg)
+                .border(1.0, n.line_strong)
+                .center_y()
+                .child(icon_button(
+                    "choose-files",
+                    "Attach files",
+                    attach_icon(n.ink_2, 16.0),
+                    n,
+                    IconTone::Ghost,
+                    32.0,
+                    5.0,
+                    |_s: &mut State, tx: &mut Tx| {
+                        tx.open_files(
+                            FileDialogOptions {
+                                title: "Choose files to send".into(),
+                                ..Default::default()
+                            },
+                            |s: &mut State, result, _tx: &mut Tx| match result {
+                                Ok(Some(paths)) if !paths.is_empty() => state::send_files(s, paths),
+                                Ok(Some(_)) | Ok(None) => {}
+                                Err(err) => {
+                                    s.notice = Some(Notice::error(format!(
+                                        "Couldn't open the file picker: {err}"
+                                    )));
+                                }
+                            },
+                        );
+                    },
+                ))
+                .child(
+                    text_input(&s.quick_send, TextStyle::new(12.5, 450.0))
+                        .key("quick-input")
+                        .label("Link or note")
+                        .placeholder(placeholder, n.ink_3)
+                        .color(n.ink)
+                        .single_line()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .on_edit(|s: &mut State| &mut s.quick_send)
+                        .on_submit(|s: &mut State, _tx: &mut Tx| state::send_quick(s)),
+                ),
         )
-        .child(details)
+        .child(icon_button(
+            "quick-send-button",
+            "Send",
+            send_icon(n.solid_ink, 16.0),
+            n,
+            IconTone::Solid,
+            32.0,
+            6.0,
+            |s: &mut State, _tx: &mut Tx| state::send_quick(s),
+        ))
 }
 
-fn status_badge(record: &DropRecord, p: Palette) -> (String, Color) {
-    match &record.status {
-        DropStatus::PendingApproval => {
-            let label = if record.direction == DropDirection::Outgoing {
-                "Awaiting approval"
-            } else {
-                "Needs approval"
-            };
-            (label.to_string(), p.warning)
-        }
-        DropStatus::Transferring { transferred, total } => {
-            let pct = if *total > 0 {
-                ((*transferred as f64 / *total as f64) * 100.0).round().clamp(0.0, 100.0) as u32
-            } else {
-                100
-            };
-            (format!("{pct}%"), p.accent)
-        }
-        DropStatus::Completed => {
-            let label = if record.direction == DropDirection::Outgoing {
-                "Delivered"
-            } else if matches!(record.payload, OfferPayload::Files { .. })
-                && !record.saved_paths.is_empty()
-            {
-                "Saved"
-            } else {
-                "Received"
-            };
-            (label.to_string(), p.success)
-        }
-        DropStatus::Rejected => ("Declined".to_string(), p.t.text_secondary),
-        DropStatus::Failed(_) => ("Failed".to_string(), p.danger),
-    }
-}
-
-fn badge(label: String, color: Color, p: Palette) -> El {
-    row()
-        .h(20.0)
-        .px(7.0)
+fn drop_overlay(s: &State, n: Palette) -> El {
+    let (title, subtitle) = match s.selected_peer() {
+        Some(peer) if peer.app_ready => (
+            format!("Release to send to {}", peer.name),
+            "Files transfer directly, peer to peer.".to_string(),
+        ),
+        Some(peer) => (
+            format!("{} isn't ready yet", peer.name),
+            format!("Taildrop isn't running on {}.", peer.name),
+        ),
+        None => (
+            "Select a device first".to_string(),
+            "Pick a device on the left, then drop files here.".to_string(),
+        ),
+    };
+    col()
+        .key("drop-overlay")
+        .pin(Some(8.0), Some(8.0), Some(8.0), Some(8.0))
+        .center()
+        .gap(4.0)
         .radius(10.0)
-        .center_y()
-        .fill(p.tint(color, 0.16, 0.12))
-        .child(text(label).font(TextStyle::new(10.0, 600.0)).color(color))
+        .fill(n.bg.mix(n.bg_subtle, 0.55))
+        .border(1.5, n.line_strong)
+        .border_dash(5.0, 4.0)
+        .child(
+            text(title)
+                .font(TextStyle::new(13.5, 600.0))
+                .color(n.ink)
+                .align(Align::Center),
+        )
+        .child(
+            text(subtitle)
+                .font(TextStyle::new(12.0, 450.0))
+                .color(n.ink_3)
+                .align(Align::Center),
+        )
 }
 
-fn button(
+// ---------------------------------------------------------------------------
+// Mobile layout (viewport narrower than 560 pt)
+// ---------------------------------------------------------------------------
+
+fn mobile_view(s: &State, cx: &mut Cx<State>, n: Palette) -> El {
+    let [top, right, bottom, left] = cx.safe_area();
+    let bottom_pad = bottom.max(cx.keyboard_inset());
+    let feed: Vec<El> = if s.records.is_empty() {
+        vec![mobile_feed_empty_state(s, n, left, right)]
+    } else {
+        s.records
+            .iter()
+            .map(|record| feed_row(record, n, 16.0 + left, 16.0 + right))
+            .collect()
+    };
+
+    col()
+        .key("taildrop-mobile")
+        .w_full()
+        .h_full()
+        .fill(n.bg)
+        .child(mobile_top_bar(s, n, top, left, right))
+        .children(
+            s.add_peer_open
+                .then(|| add_peer_bar(s, n, "mobile-add-peer", 12.0 + left, 12.0 + right, 36.0)),
+        )
+        .children(
+            s.notice
+                .as_ref()
+                .map(|notice| notice_banner(notice, n, 14.0 + left, 14.0 + right)),
+        )
+        .child(mobile_peer_strip(s, n, left, right))
+        .child(
+            col()
+                .key("mobile-feed")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .fill(n.bg)
+                .children(feed),
+        )
+        .child(mobile_composer(s, n, left, right, bottom_pad))
+}
+
+fn mobile_top_bar(s: &State, n: Palette, top: f32, left: f32, right: f32) -> El {
+    let dot_color = if s.listening {
+        n.dot_ready
+    } else if s.startup_error.is_some() {
+        n.dot_error
+    } else {
+        n.dot_offline
+    };
+    let refresh_label = if s.refreshing { "Refreshing…" } else { "Refresh" };
+    col()
+        .key("mobile-top-bar")
+        .w_full()
+        .pt(top)
+        .fill(n.bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], n.line)
+        .child(
+            row()
+                .w_full()
+                .h(HEADER_H)
+                .pl(14.0 + left)
+                .pr(8.0 + right)
+                .gap(8.0)
+                .items_center()
+                .justify_between()
+                .child(
+                    col()
+                        .gap(2.0)
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .child(
+                            text("Taildrop")
+                                .font(TextStyle::new(14.0, 600.0).tracking(-0.15))
+                                .color(n.ink)
+                                .max_lines(1),
+                        )
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .items_center()
+                                .min_w(0.0)
+                                .child(dot(dot_color, 6.0))
+                                .child(
+                                    text(local_status_text(s))
+                                        .font(TextStyle::new(11.0, 450.0).mono())
+                                        .color(n.ink_3)
+                                        .max_lines(1)
+                                        .grow(1.0)
+                                        .min_w(0.0),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(2.0)
+                        .items_center()
+                        .child(icon_button(
+                            "mobile-add-peer-toggle",
+                            "Add peer",
+                            plus_icon(if s.add_peer_open { n.ink } else { n.ink_2 }, 17.0),
+                            n,
+                            IconTone::Ghost,
+                            36.0,
+                            8.0,
+                            |s: &mut State, _tx: &mut Tx| state::toggle_add_peer(s),
+                        ))
+                        .child(icon_button(
+                            "mobile-refresh-peers",
+                            refresh_label,
+                            refresh_icon(if s.refreshing { n.ink_3 } else { n.ink_2 }, 17.0),
+                            n,
+                            IconTone::Ghost,
+                            36.0,
+                            8.0,
+                            |s: &mut State, _tx: &mut Tx| state::request_refresh(s),
+                        )),
+                ),
+        )
+}
+
+fn local_status_text(s: &State) -> String {
+    if let Some(ip) = &s.tailscale_ip {
+        return ip.clone();
+    }
+    if !s.listening {
+        return if s.startup_error.is_some() {
+            "Listener unavailable".into()
+        } else {
+            "Starting listener…".into()
+        };
+    }
+    "No Tailscale IP".into()
+}
+
+fn add_peer_bar(
+    s: &State,
+    n: Palette,
+    key: &str,
+    pad_left: f32,
+    pad_right: f32,
+    height: f32,
+) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .pl(pad_left)
+        .pr(pad_right)
+        .py(8.0)
+        .gap(6.0)
+        .items_center()
+        .fill(n.bg_subtle)
+        .border_sides([0.0, 0.0, 1.0, 0.0], n.line)
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .h(height)
+                .px(8.0)
+                .radius(7.0)
+                .fill(n.bg)
+                .border(1.0, n.line_strong)
+                .center_y()
+                .child(
+                    text_input(&s.add_peer_input, TextStyle::new(12.0, 450.0))
+                        .key(format!("{key}-input"))
+                        .label("Tailscale IP or hostname")
+                        .placeholder("Tailscale IP or hostname...", n.ink_3)
+                        .color(n.ink)
+                        .single_line()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .on_edit(|s: &mut State| &mut s.add_peer_input)
+                        .on_submit(|s: &mut State, _tx: &mut Tx| state::submit_add_peer(s)),
+                ),
+        )
+        .child(solid_button_h(
+            format!("{key}-submit"),
+            "Add",
+            height,
+            n,
+            |s: &mut State, _tx: &mut Tx| state::submit_add_peer(s),
+        ))
+}
+
+fn mobile_peer_strip(s: &State, n: Palette, left: f32, right: f32) -> El {
+    let content = if s.peers.is_empty() {
+        let hint = if s.refreshing {
+            "Scanning your tailnet…"
+        } else {
+            "No devices yet — tap + to add a peer"
+        };
+        row()
+            .h(56.0)
+            .pl(14.0 + left)
+            .pr(14.0 + right)
+            .items_center()
+            .child(
+                text(hint)
+                    .font(TextStyle::new(12.0, 450.0))
+                    .color(n.ink_3)
+                    .max_lines(1),
+            )
+    } else {
+        row()
+            .h(56.0)
+            .pl(12.0 + left)
+            .pr(12.0 + right)
+            .gap(8.0)
+            .items_center()
+            .children(
+                s.peers
+                    .iter()
+                    .map(|peer| mobile_peer_chip(peer, s.selected == Some(peer.addr), n)),
+            )
+    };
+    row()
+        .key("mobile-peer-strip")
+        .w_full()
+        .h(56.0)
+        .scroll_x()
+        .fill(n.bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], n.line)
+        .child(content)
+}
+
+fn mobile_peer_chip(peer: &PeerStatus, selected: bool, n: Palette) -> El {
+    let addr = peer.addr;
+    let (status_color, _) = peer_status(peer, n);
+    let os = os_label(&peer.os);
+    let label = format!("Select {} ({os})", peer.name);
+    let fill = if selected { n.bg_selected } else { n.bg_subtle };
+    let hover_fill = if selected { n.bg_selected } else { n.bg_hover };
+    row()
+        .key(format!("mobile-peer-{addr}"))
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(34.0)
+        .px(12.0)
+        .gap(7.0)
+        .items_center()
+        .radius(17.0)
+        .fill(fill)
+        .border(1.0, if selected { n.line_strong } else { n.line })
+        .hover_fill(hover_fill)
+        .press_fill(n.bg_selected)
+        .on_press(move |s: &mut State| {
+            s.selected = Some(addr);
+            if s.notice.as_ref().is_some_and(|notice| notice.kind == NoticeKind::Error) {
+                s.notice = None;
+            }
+        })
+        .child(dot(status_color, 6.0))
+        .child(
+            text(peer.name.clone())
+                .font(TextStyle::new(12.5, 500.0))
+                .color(if selected { n.ink } else { n.ink_2 })
+                .max_lines(1),
+        )
+}
+
+fn mobile_feed_empty_state(s: &State, n: Palette, left: f32, right: f32) -> El {
+    let hint = match s.selected_peer() {
+        Some(peer) if peer.app_ready => {
+            format!("Send files, a link, or a note to {}.", peer.name)
+        }
+        Some(peer) => format!("{} is listed, but Taildrop isn't running there yet.", peer.name),
+        None => "Tap + to add a peer by Tailscale IP.".to_string(),
+    };
+    col()
+        .key("mobile-feed-empty")
+        .w_full()
+        .pl(16.0 + left)
+        .pr(16.0 + right)
+        .pt(32.0)
+        .gap(6.0)
+        .items_center()
+        .child(
+            text("No transfers yet")
+                .font(TextStyle::new(13.0, 550.0))
+                .color(n.ink_2)
+                .align(Align::Center),
+        )
+        .child(
+            text(hint)
+                .font(TextStyle::new(12.0, 450.0))
+                .color(n.ink_3)
+                .align(Align::Center)
+                .wrap()
+                .w_full(),
+        )
+}
+
+fn mobile_composer(s: &State, n: Palette, left: f32, right: f32, bottom_pad: f32) -> El {
+    let placeholder = match s.selected_peer() {
+        Some(peer) => format!("Message {}...", peer.name),
+        None => "Drop files or type a note...".to_string(),
+    };
+    col()
+        .key("mobile-composer")
+        .w_full()
+        .pb(bottom_pad)
+        .fill(n.bg_subtle)
+        .border_sides([1.0, 0.0, 0.0, 0.0], n.line)
+        .child(
+            row()
+                .w_full()
+                .h(FOOTER_H)
+                .pl(12.0 + left)
+                .pr(12.0 + right)
+                .gap(8.0)
+                .items_center()
+                .child(
+                    row()
+                        .key("mobile-quick-input-wrap")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h(36.0)
+                        .pl(1.0)
+                        .pr(10.0)
+                        .gap(4.0)
+                        .radius(8.0)
+                        .fill(n.bg)
+                        .border(1.0, n.line_strong)
+                        .center_y()
+                        .child(icon_button(
+                            "mobile-choose-files",
+                            "Attach files",
+                            attach_icon(n.ink_2, 16.0),
+                            n,
+                            IconTone::Ghost,
+                            34.0,
+                            6.0,
+                            |_s: &mut State, tx: &mut Tx| {
+                                tx.open_files(
+                                    FileDialogOptions {
+                                        title: "Choose files to send".into(),
+                                        ..Default::default()
+                                    },
+                                    |s: &mut State, result, _tx: &mut Tx| match result {
+                                        Ok(Some(paths)) if !paths.is_empty() => state::send_files(s, paths),
+                                        Ok(Some(_)) | Ok(None) => {}
+                                        Err(err) => {
+                                            s.notice = Some(Notice::error(format!(
+                                                "Couldn't open the file picker: {err}"
+                                            )));
+                                        }
+                                    },
+                                );
+                            },
+                        ))
+                        .child(
+                            text_input(&s.quick_send, TextStyle::new(13.0, 450.0))
+                                .key("mobile-quick-input")
+                                .label("Link or note")
+                                .placeholder(placeholder, n.ink_3)
+                                .color(n.ink)
+                                .single_line()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .on_edit(|s: &mut State| &mut s.quick_send)
+                                .on_submit(|s: &mut State, _tx: &mut Tx| state::send_quick(s)),
+                        ),
+                )
+                .child(icon_button(
+                    "mobile-quick-send-button",
+                    "Send",
+                    send_icon(n.solid_ink, 16.0),
+                    n,
+                    IconTone::Solid,
+                    36.0,
+                    8.0,
+                    |s: &mut State, _tx: &mut Tx| state::send_quick(s),
+                )),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Shared pieces
+// ---------------------------------------------------------------------------
+
+fn dot(color: Color, size: f32) -> El {
+    el().size(size, size).radius(size * 0.5).fill(color)
+}
+
+// ---------------------------------------------------------------------------
+// Monochrome vector icons (16×16 viewBox, SVG path data rendered by Rune)
+// ---------------------------------------------------------------------------
+
+fn icon_canvas(shape: Shape, size: f32) -> El {
+    canvas(shape).size(size, size)
+}
+
+fn refresh_icon(color: Color, size: f32) -> El {
+    let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(
+        "M14 8a6 6 0 1 1-6-6c1.68 0 3.29.67 4.49 1.83L14 5.33M14 2v3.33h-3.33",
+        1.5,
+        LineCap::Round,
+        color,
+    );
+    icon_canvas(shape, size)
+}
+
+fn plus_icon(color: Color, size: f32) -> El {
+    let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(
+        "M8 3.25v9.5M3.25 8h9.5",
+        1.5,
+        LineCap::Round,
+        color,
+    );
+    icon_canvas(shape, size)
+}
+
+fn attach_icon(color: Color, size: f32) -> El {
+    let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(
+        "M11 5.5v5a3 3 0 0 1-6 0V4a2 2 0 0 1 4 0v6a1 1 0 0 1-2 0V5",
+        1.5,
+        LineCap::Round,
+        color,
+    );
+    icon_canvas(shape, size)
+}
+
+fn send_icon(color: Color, size: f32) -> El {
+    let shape = Shape::new().view_box(16.0, 16.0).fill_svg(
+        "M8 2.75L13.25 8H9.5V13.25H6.5V8H2.75Z",
+        color,
+    );
+    icon_canvas(shape, size)
+}
+
+fn external_link_icon(color: Color, size: f32) -> El {
+    let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(
+        "M9.5 2.5h4v4M6.5 9.5l7-7M12 8.5v4.25a1.25 1.25 0 0 1-1.25 1.25h-7.5A1.25 1.25 0 0 1 2 12.75v-7.5A1.25 1.25 0 0 1 3.25 4h4.25",
+        1.4,
+        LineCap::Round,
+        color,
+    );
+    icon_canvas(shape, size)
+}
+
+fn folder_icon(color: Color, size: f32) -> El {
+    let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(
+        "M2 12V4a1.5 1.5 0 0 1 1.5-1.5h2.6c.55 0 1.07.3 1.35.78l.42.72h4.63A1.5 1.5 0 0 1 14 5.5V12a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12Z",
+        1.4,
+        LineCap::Round,
+        color,
+    );
+    icon_canvas(shape, size)
+}
+
+fn close_icon(color: Color, size: f32) -> El {
+    let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(
+        "M4.25 4.25l7.5 7.5M11.75 4.25l-7.5 7.5",
+        1.5,
+        LineCap::Round,
+        color,
+    );
+    icon_canvas(shape, size)
+}
+
+#[derive(Clone, Copy)]
+enum IconTone {
+    /// Transparent square icon button with a subtle hover fill and no border.
+    Ghost,
+    /// High-contrast monochrome square icon button (near-white on dark, near-black on light).
+    Solid,
+}
+
+fn icon_button(
     key: impl Into<String>,
     label: impl Into<String>,
-    p: Palette,
-    tone: Tone,
-    small: bool,
+    icon: El,
+    n: Palette,
+    tone: IconTone,
+    size: f32,
+    corner: f32,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     let key = key.into();
     let label = label.into();
-    let t = p.t;
-    let (fill, border_color, hover_fill, press_fill, text_color) = match tone {
-        Tone::Primary => (
-            p.accent_solid,
-            p.accent_solid,
-            p.accent_hover,
-            p.accent_solid.mix(Color::BLACK, 0.12),
-            Color::WHITE,
-        ),
-        Tone::Soft => (
-            p.tint(p.accent, 0.15, 0.10),
-            p.tint(p.accent, 0.30, 0.24),
-            p.tint(p.accent, 0.24, 0.17),
-            p.tint(p.accent, 0.30, 0.22),
-            p.accent,
-        ),
-        Tone::Secondary => (
-            t.card,
-            t.card_border,
-            t.card.mix(if p.dark { Color::WHITE } else { Color::BLACK }, 0.055),
-            t.card.mix(if p.dark { Color::BLACK } else { Color::BLACK }, 0.11),
-            t.text,
-        ),
+    let (fill, hover_fill, press_fill) = match tone {
+        IconTone::Ghost => (Color::TRANSPARENT, n.bg_hover, n.bg_selected),
+        IconTone::Solid => (n.solid_bg, n.solid_hover, n.solid_press),
     };
-    let height = if small { 24.0 } else { 34.0 };
-    let px = if small { 9.0 } else { 13.0 };
-    let corner = if small { 7.0 } else { 9.0 };
-    let font = if small {
-        TextStyle::new(11.0, 600.0)
-    } else {
-        TextStyle::new(12.5, 600.0)
-    };
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(size, size)
+        .center()
+        .radius(corner)
+        .fill(fill)
+        .hover_fill(hover_fill)
+        .press_fill(press_fill)
+        .on_press(on_press)
+        .child(icon)
+}
 
+/// The only coloured elements in the window: device status dots.
+fn peer_status(peer: &PeerStatus, n: Palette) -> (Color, &'static str) {
+    if peer.app_ready {
+        (n.dot_ready, "Ready")
+    } else if peer.online {
+        (n.dot_online, "Online")
+    } else {
+        (n.dot_offline, "Offline")
+    }
+}
+
+/// High-contrast monochrome text CTA: near-white on dark, near-black on light.
+fn solid_button(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    n: Palette,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    solid_button_h(key, label, 26.0, n, on_press)
+}
+
+fn solid_button_h(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    height: f32,
+    n: Palette,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let key = key.into();
+    let label = label.into();
     row()
         .key(key)
         .role("button")
@@ -1007,15 +1375,14 @@ fn button(
         .focusable(true)
         .cursor(Cursor::Pointer)
         .h(height)
-        .px(px)
+        .px(11.0)
         .center()
-        .radius(corner)
-        .fill(fill)
-        .border(1.0, border_color)
-        .hover_fill(hover_fill)
-        .press_fill(press_fill)
+        .radius(6.0)
+        .fill(n.solid_bg)
+        .hover_fill(n.solid_hover)
+        .press_fill(n.solid_press)
         .on_press(on_press)
-        .child(text(label).font(font).color(text_color))
+        .child(text(label).font(TextStyle::new(12.0, 600.0)).color(n.solid_ink))
 }
 
 fn os_label(os: &str) -> String {

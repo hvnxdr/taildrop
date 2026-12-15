@@ -164,6 +164,28 @@ pub struct PeerStatus {
     pub device_info: Option<DeviceInfo>,
 }
 
+/// A peer as advertised over the `GET /v1/peers` gossip endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GossipPeer {
+    pub name: String,
+    pub dns_name: String,
+    pub os: String,
+    pub addr: SocketAddr,
+    pub online: bool,
+}
+
+impl GossipPeer {
+    pub fn from_peer_status(peer: &PeerStatus) -> Self {
+        Self {
+            name: peer.name.clone(),
+            dns_name: peer.dns_name.clone(),
+            os: peer.os.clone(),
+            addr: peer.addr,
+            online: peer.online,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TransferProgress {
     pub offer_id: Uuid,

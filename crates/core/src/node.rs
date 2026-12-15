@@ -1,24 +1,29 @@
-use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use futures_util::future::join_all;
+use reqwest::Client;
 use tokio::fs;
 use tokio::sync::{RwLock, broadcast};
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::DEFAULT_PORT;
-use crate::client::{build_http_client, hash_file, probe_peer, send_offer};
+use crate::client::{
+    build_http_client, fetch_peer_gossip, hash_file, probe_peer, send_offer,
+};
 use crate::identity::{
     DeviceIdentity, TrustStore, default_config_dir, default_download_dir,
 };
 use crate::protocol::{
-    DropEvent, FileMeta, OfferPayload, OfferRequest, OfferResponse, OfferStatus, PeerStatus,
+    DeviceInfo, DropEvent, FileMeta, GossipPeer, OfferPayload, OfferRequest, OfferResponse,
+    OfferStatus, PeerStatus,
 };
+use crate::saved_peers::{SavedPeer, SavedPeersStore};
 use crate::server::{OutgoingFile, ServerState, start_server};
 use crate::tailscale::{TailscaleStatus, discover_status};
 
@@ -81,6 +86,7 @@ pub struct TaildropNode {
     server_state: ServerState,
     peers: Arc<RwLock<Vec<PeerStatus>>>,
     records: Arc<RwLock<Vec<DropRecord>>>,
+    saved_peers: Arc<RwLock<SavedPeersStore>>,
     tailscale_status: Arc<RwLock<Option<TailscaleStatus>>>,
 }
 
@@ -100,6 +106,18 @@ impl TaildropNode {
             TrustStore::in_memory()
         } else {
             TrustStore::load_or_create(&config.config_dir)?
+        };
+
+        let saved_peers = if config.ephemeral_identity {
+            SavedPeersStore::in_memory()
+        } else {
+            match SavedPeersStore::load_or_create(&config.config_dir) {
+                Ok(store) => store,
+                Err(err) => {
+                    warn!("failed to load saved peers, using in-memory store: {err:#}");
+                    SavedPeersStore::in_memory()
+                }
+            }
         };
 
         let ts_status = discover_status().await.ok();
@@ -126,6 +144,7 @@ impl TaildropNode {
             outgoing_files: Arc::new(RwLock::new(HashMap::new())),
             pending_incoming: Arc::new(RwLock::new(HashMap::new())),
             pending_outgoing: Arc::new(RwLock::new(Vec::new())),
+            gossip_peers: Arc::new(RwLock::new(Vec::new())),
             http_client,
             events: events.clone(),
         };
@@ -133,6 +152,24 @@ impl TaildropNode {
         let (listen_addr, _handle) = start_server(bind_addr, server_state.clone()).await?;
         let mut server_state = server_state;
         server_state.listen_port = listen_addr.port();
+
+        // Seed the gossip list with our own Tailscale identity when available.
+        if let Some(self_peer) = ts_status.as_ref().and_then(|status| status.self_peer.as_ref()) {
+            if let Some(ip) = self_peer.ipv4 {
+                let self_gossip = GossipPeer {
+                    name: identity.name.clone(),
+                    dns_name: self_peer.dns_name.clone(),
+                    os: if self_peer.os.is_empty() {
+                        identity.os.clone()
+                    } else {
+                        self_peer.os.clone()
+                    },
+                    addr: SocketAddr::new(IpAddr::V4(ip), listen_addr.port()),
+                    online: true,
+                };
+                *server_state.gossip_peers.write().await = vec![self_gossip];
+            }
+        }
 
         let records = Arc::new(RwLock::new(Vec::new()));
         let records_bg = records.clone();
@@ -228,6 +265,7 @@ impl TaildropNode {
             server_state,
             peers: Arc::new(RwLock::new(Vec::new())),
             records,
+            saved_peers: Arc::new(RwLock::new(saved_peers)),
             tailscale_status: Arc::new(RwLock::new(ts_status)),
         })
     }
@@ -256,55 +294,322 @@ impl TaildropNode {
         format!("http://{}", self.listen_addr)
     }
 
-    /// Refresh Tailscale peers and concurrently probe online peers for the Taildrop service.
-    pub async fn refresh_peers(&self, port: u16) -> Result<Vec<PeerStatus>> {
-        let status = discover_status().await?;
-        let self_uid = status.self_user_id();
-        *self.server_state.tailscale_user_id.write().await = self_uid;
-        *self.tailscale_status.write().await = Some(status.clone());
+    /// Base URL advertised to `peer_addr` in outgoing offers.
+    ///
+    /// When listening on an unspecified address (`0.0.0.0` / `::`, e.g. on Android),
+    /// this resolves the concrete local source IP used to reach `peer_addr` so the
+    /// receiver can call back to us.
+    pub async fn sender_base_url_for(&self, peer_addr: SocketAddr) -> String {
+        let ip = self.resolve_sender_ip(peer_addr).await;
+        format!("http://{}", SocketAddr::new(ip, self.listen_addr.port()))
+    }
+
+    async fn resolve_sender_ip(&self, peer_addr: SocketAddr) -> IpAddr {
+        let listen_ip = self.listen_addr.ip();
+        if !listen_ip.is_unspecified() {
+            return listen_ip;
+        }
+        if let Some(ip) = local_ip_for_peer(peer_addr) {
+            if !ip.is_unspecified() {
+                return ip;
+            }
+        }
+        if let Some(ip) = self
+            .tailscale_status
+            .read()
+            .await
+            .as_ref()
+            .and_then(|status| status.self_ipv4())
+        {
+            return IpAddr::V4(ip);
+        }
+        if peer_addr.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        }
+    }
+
+    pub async fn manual_peers(&self) -> Vec<SavedPeer> {
+        self.saved_peers.read().await.list()
+    }
+
+    /// Persist a manually paired peer (`ip[:port]`, `hostname[:port]`), probe it, and
+    /// pull its peer gossip list.
+    pub async fn add_manual_peer(&self, target: &str) -> Result<PeerStatus> {
+        let addr = resolve_peer_target(target, DEFAULT_PORT).await?;
+        let label = Some(target.trim().to_string()).filter(|s| !s.is_empty());
+        {
+            let mut store = self.saved_peers.write().await;
+            store.add(addr, label.clone())?;
+        }
 
         let client = self.server_state.http_client.clone();
-        let probes = status.peers.into_iter().filter_map(|p| {
-            let ip = p.ipv4?;
-            let addr = SocketAddr::new(IpAddr::V4(ip), port);
-            let same_user = self_uid.is_some() && p.user_id == self_uid;
-            let client = client.clone();
-            Some(async move {
-                let device_info = if p.online {
-                    probe_peer(&client, addr).await
-                } else {
-                    None
-                };
-                PeerStatus {
-                    name: device_info
-                        .as_ref()
-                        .map(|d| d.name.clone())
-                        .unwrap_or_else(|| p.host_name.clone()),
-                    dns_name: p.dns_name,
-                    os: p.os,
-                    addr,
-                    online: p.online,
-                    app_ready: device_info.is_some(),
-                    same_user,
-                    device_info,
+        let device_info = probe_peer(&client, addr).await;
+        let gossip = if device_info.is_some() {
+            fetch_peer_gossip(&client, addr).await
+        } else {
+            None
+        };
+
+        let saved = SavedPeer { addr, label };
+        let target_status = manual_peer_status(&saved, device_info);
+        let mut peers = self.peers.read().await.clone();
+        merge_manual_result(&mut peers, target_status.clone());
+
+        if let Some(list) = gossip {
+            let mut seen: HashSet<SocketAddr> = peers.iter().map(|p| p.addr).collect();
+            seen.insert(self.listen_addr);
+            let gossip_peers: Vec<GossipPeer> = list
+                .into_iter()
+                .filter(|gp| {
+                    gp.addr.port() != 0
+                        && !gp.addr.ip().is_unspecified()
+                        && seen.insert(gp.addr)
+                })
+                .collect();
+            let self_device_id = self.identity.device_id.clone();
+            let probes = gossip_peers.into_iter().map(|gp| {
+                let client = client.clone();
+                let self_device_id = self_device_id.clone();
+                async move { probe_gossip_peer(&client, gp, &self_device_id).await }
+            });
+            for maybe in join_all(probes).await {
+                if let Some(peer) = maybe {
+                    merge_peer(&mut peers, peer);
+                }
+            }
+        }
+
+        sort_peers(&mut peers);
+        *self.peers.write().await = peers.clone();
+        self.refresh_gossip_list(&peers).await;
+        let _ = self
+            .server_state
+            .events
+            .send(DropEvent::PeersUpdated(peers));
+        Ok(target_status)
+    }
+
+    /// Remove a manually paired peer from `saved_peers.json` and the peer list.
+    pub async fn remove_manual_peer(&self, addr: SocketAddr) -> Result<()> {
+        let removed = {
+            let mut store = self.saved_peers.write().await;
+            store.remove(addr)?
+        };
+        if removed {
+            let mut peers = self.peers.read().await.clone();
+            let before = peers.len();
+            peers.retain(|p| p.addr != addr);
+            if peers.len() != before {
+                *self.peers.write().await = peers.clone();
+                self.refresh_gossip_list(&peers).await;
+                let _ = self
+                    .server_state
+                    .events
+                    .send(DropEvent::PeersUpdated(peers));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refresh known peers: Tailscale discovery when available, plus saved manual
+    /// peers and their `/v1/peers` gossip lists.
+    ///
+    /// On platforms where Tailscale's LocalAPI/CLI is unavailable (e.g. Android),
+    /// this falls back to saved manual peers and gossip instead of failing.
+    pub async fn refresh_peers(&self, port: u16) -> Result<Vec<PeerStatus>> {
+        let client = self.server_state.http_client.clone();
+        let saved = self.saved_peers.read().await.list();
+
+        let discovered = match discover_status().await {
+            Ok(status) => {
+                let self_uid = status.self_user_id();
+                *self.server_state.tailscale_user_id.write().await = self_uid;
+                *self.tailscale_status.write().await = Some(status.clone());
+                Some(status)
+            }
+            Err(err) => {
+                *self.tailscale_status.write().await = None;
+                if saved.is_empty() {
+                    return Err(err);
+                }
+                warn!("Tailscale status unavailable ({err}); falling back to saved manual peers");
+                None
+            }
+        };
+
+        let self_uid = discovered.as_ref().and_then(|status| status.self_user_id());
+
+        let tailscale_probes = discovered.as_ref().map(|status| {
+            status
+                .peers
+                .iter()
+                .filter_map(|p| {
+                    let ip = p.ipv4?;
+                    let addr = SocketAddr::new(IpAddr::V4(ip), port);
+                    let same_user = self_uid.is_some() && p.user_id == self_uid;
+                    let client = client.clone();
+                    let peer = p.clone();
+                    Some(async move {
+                        let device_info = if peer.online {
+                            probe_peer(&client, addr).await
+                        } else {
+                            None
+                        };
+                        PeerStatus {
+                            name: device_info
+                                .as_ref()
+                                .map(|d| d.name.clone())
+                                .unwrap_or_else(|| peer.host_name.clone()),
+                            dns_name: peer.dns_name.clone(),
+                            os: peer.os.clone(),
+                            addr,
+                            online: peer.online,
+                            app_ready: device_info.is_some(),
+                            same_user,
+                            device_info,
+                        }
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+
+        let manual_probes = saved
+            .into_iter()
+            .map(|saved_peer| {
+                let client = client.clone();
+                async move {
+                    let addr = saved_peer.addr;
+                    let device_info = probe_peer(&client, addr).await;
+                    let gossip = if device_info.is_some() {
+                        fetch_peer_gossip(&client, addr).await
+                    } else {
+                        None
+                    };
+                    let status = manual_peer_status(&saved_peer, device_info);
+                    (status, gossip)
                 }
             })
-        });
+            .collect::<Vec<_>>();
 
-        let mut results = join_all(probes).await;
-        results.sort_by(|a, b| {
-            b.app_ready
-                .cmp(&a.app_ready)
-                .then_with(|| b.online.cmp(&a.online))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+        let (tailscale_results, manual_results) = tokio::join!(
+            async move {
+                match tailscale_probes {
+                    Some(probes) => join_all(probes).await,
+                    None => Vec::new(),
+                }
+            },
+            join_all(manual_probes),
+        );
 
+        let mut results = tailscale_results;
+        let mut gossip_batches: Vec<Vec<GossipPeer>> = Vec::new();
+        for (status, gossip) in manual_results {
+            merge_manual_result(&mut results, status);
+            if let Some(list) = gossip {
+                gossip_batches.push(list);
+            }
+        }
+
+        let mut seen: HashSet<SocketAddr> = results.iter().map(|p| p.addr).collect();
+        seen.insert(self.listen_addr);
+        let mut gossip_peers = Vec::new();
+        for batch in gossip_batches {
+            for gp in batch {
+                if gp.addr.port() == 0 || gp.addr.ip().is_unspecified() {
+                    continue;
+                }
+                if seen.insert(gp.addr) {
+                    gossip_peers.push(gp);
+                }
+            }
+        }
+
+        let self_device_id = self.identity.device_id.clone();
+        let gossip_probes = gossip_peers.into_iter().map(|gp| {
+            let client = client.clone();
+            let self_device_id = self_device_id.clone();
+            async move { probe_gossip_peer(&client, gp, &self_device_id).await }
+        });
+        for maybe in join_all(gossip_probes).await {
+            if let Some(peer) = maybe {
+                merge_peer(&mut results, peer);
+            }
+        }
+
+        sort_peers(&mut results);
         *self.peers.write().await = results.clone();
+        self.refresh_gossip_list(&results).await;
         let _ = self
             .server_state
             .events
             .send(DropEvent::PeersUpdated(results.clone()));
         Ok(results)
+    }
+
+    /// Rebuild the gossip list served over `GET /v1/peers` from our own identity
+    /// and the current peer list.
+    async fn refresh_gossip_list(&self, peers: &[PeerStatus]) {
+        let ts_status = self.tailscale_status.read().await.clone();
+        let mut self_gossip = ts_status.as_ref().and_then(|status| {
+            let self_peer = status.self_peer.as_ref()?;
+            let ip = self_peer.ipv4?;
+            Some(GossipPeer {
+                name: self.identity.name.clone(),
+                dns_name: self_peer.dns_name.clone(),
+                os: if self_peer.os.is_empty() {
+                    self.identity.os.clone()
+                } else {
+                    self_peer.os.clone()
+                },
+                addr: SocketAddr::new(IpAddr::V4(ip), self.listen_addr.port()),
+                online: true,
+            })
+        });
+
+        if self_gossip.is_none() {
+            let mut fallback_local: Option<IpAddr> = None;
+            for peer in peers {
+                if let Some(ip) = local_ip_for_peer(peer.addr) {
+                    if ip.is_unspecified() {
+                        continue;
+                    }
+                    if !ip.is_loopback() {
+                        fallback_local = Some(ip);
+                        break;
+                    }
+                    fallback_local.get_or_insert(ip);
+                }
+            }
+            if let Some(ip) = fallback_local {
+                self_gossip = Some(GossipPeer {
+                    name: self.identity.name.clone(),
+                    dns_name: String::new(),
+                    os: self.identity.os.clone(),
+                    addr: SocketAddr::new(ip, self.listen_addr.port()),
+                    online: true,
+                });
+            }
+        }
+
+        let mut gossip = Vec::with_capacity(peers.len() + 1);
+        let mut seen = HashSet::new();
+        if let Some(self_entry) = self_gossip {
+            if self_entry.addr.port() != 0 && !self_entry.addr.ip().is_unspecified() {
+                seen.insert(self_entry.addr);
+                gossip.push(self_entry);
+            }
+        }
+        for peer in peers {
+            if peer.addr.port() == 0 || peer.addr.ip().is_unspecified() {
+                continue;
+            }
+            if seen.insert(peer.addr) {
+                gossip.push(GossipPeer::from_peer_status(peer));
+            }
+        }
+        *self.server_state.gossip_peers.write().await = gossip;
     }
 
     pub async fn send_link(
@@ -370,7 +675,8 @@ impl TaildropNode {
         }
 
         let payload = OfferPayload::Files { files: metas };
-        let offer = OfferRequest::new_signed(&self.identity, self.sender_base_url(), payload)?;
+        let sender_base_url = self.sender_base_url_for(peer_addr).await;
+        let offer = OfferRequest::new_signed(&self.identity, sender_base_url, payload)?;
         {
             let mut map = self.server_state.outgoing_files.write().await;
             for (fid, entry) in prepared {
@@ -387,7 +693,8 @@ impl TaildropNode {
         peer_name: String,
         payload: OfferPayload,
     ) -> Result<OfferResponse> {
-        let offer = OfferRequest::new_signed(&self.identity, self.sender_base_url(), payload)?;
+        let sender_base_url = self.sender_base_url_for(peer_addr).await;
+        let offer = OfferRequest::new_signed(&self.identity, sender_base_url, payload)?;
         self.dispatch_offer(peer_addr, peer_name, offer).await
     }
 
@@ -488,6 +795,166 @@ impl TaildropNode {
             });
         Ok(())
     }
+}
+
+/// Determine the local IP that the OS would use as the source address when
+/// sending to `peer_addr`, using a connected UDP socket (no packets are sent).
+pub fn local_ip_for_peer(peer_addr: SocketAddr) -> Option<IpAddr> {
+    let bind_addr = match peer_addr {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    let socket = std::net::UdpSocket::bind(bind_addr).ok()?;
+    socket.connect(peer_addr).ok()?;
+    let local = socket.local_addr().ok()?;
+    let ip = local.ip();
+    if ip.is_unspecified() { None } else { Some(ip) }
+}
+
+/// Resolve a user-supplied peer target (`ip:port`, `ip`, `[ipv6]:port`, or
+/// `hostname[:port]`) into a socket address.
+pub async fn resolve_peer_target(target: &str, default_port: u16) -> Result<SocketAddr> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(anyhow!("empty peer address"));
+    }
+    if let Ok(addr) = target.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    if let Ok(ip) = target.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, default_port));
+    }
+    if let Some(inner) = target
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        if let Ok(ip) = inner.parse::<IpAddr>() {
+            return Ok(SocketAddr::new(ip, default_port));
+        }
+    }
+
+    let (host, port) = if let Some((host, port_str)) = target.rsplit_once(':') {
+        if host.contains(':') {
+            // Bare IPv6 should already have parsed above.
+            (target, default_port)
+        } else if host.is_empty() {
+            return Err(anyhow!("invalid peer address '{target}'"));
+        } else {
+            let port = port_str
+                .parse::<u16>()
+                .with_context(|| format!("invalid port in '{target}'"))?;
+            (host, port)
+        }
+    } else {
+        (target, default_port)
+    };
+
+    let resolved = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("failed to resolve host '{host}'"))?;
+    let addrs: Vec<SocketAddr> = resolved.collect();
+    addrs
+        .iter()
+        .find(|addr| addr.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+        .ok_or_else(|| anyhow!("host '{host}' did not resolve to any address"))
+}
+
+fn manual_peer_status(saved: &SavedPeer, device_info: Option<DeviceInfo>) -> PeerStatus {
+    let app_ready = device_info.is_some();
+    PeerStatus {
+        name: device_info
+            .as_ref()
+            .map(|info| info.name.clone())
+            .or_else(|| saved.label.clone())
+            .unwrap_or_else(|| saved.addr.to_string()),
+        dns_name: saved.label.clone().unwrap_or_default(),
+        os: device_info
+            .as_ref()
+            .map(|info| info.os.clone())
+            .unwrap_or_else(|| "unknown".to_string()),
+        addr: saved.addr,
+        online: app_ready,
+        app_ready,
+        same_user: true,
+        device_info,
+    }
+}
+
+fn merge_manual_result(list: &mut Vec<PeerStatus>, manual: PeerStatus) {
+    if let Some(existing) = list.iter_mut().find(|p| p.addr == manual.addr) {
+        if existing.app_ready && !manual.app_ready {
+            return;
+        }
+        let dns_name = if existing.dns_name.is_empty() {
+            manual.dns_name.clone()
+        } else {
+            existing.dns_name.clone()
+        };
+        let os = if existing.os.is_empty() || existing.os == "unknown" {
+            manual.os.clone()
+        } else {
+            existing.os.clone()
+        };
+        let same_user = existing.same_user || manual.same_user;
+        *existing = PeerStatus {
+            dns_name,
+            os,
+            same_user,
+            ..manual
+        };
+    } else {
+        list.push(manual);
+    }
+}
+
+fn merge_peer(list: &mut Vec<PeerStatus>, peer: PeerStatus) {
+    if let Some(existing) = list.iter_mut().find(|p| p.addr == peer.addr) {
+        *existing = peer;
+    } else {
+        list.push(peer);
+    }
+}
+
+fn sort_peers(results: &mut [PeerStatus]) {
+    results.sort_by(|a, b| {
+        b.app_ready
+            .cmp(&a.app_ready)
+            .then_with(|| b.online.cmp(&a.online))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+}
+
+async fn probe_gossip_peer(
+    client: &Client,
+    gossip: GossipPeer,
+    self_device_id: &str,
+) -> Option<PeerStatus> {
+    let device_info = probe_peer(client, gossip.addr).await;
+    if device_info
+        .as_ref()
+        .is_some_and(|info| info.device_id == self_device_id)
+    {
+        return None;
+    }
+    let app_ready = device_info.is_some();
+    Some(PeerStatus {
+        name: device_info
+            .as_ref()
+            .map(|info| info.name.clone())
+            .unwrap_or_else(|| gossip.name.clone()),
+        dns_name: gossip.dns_name.clone(),
+        os: device_info
+            .as_ref()
+            .map(|info| info.os.clone())
+            .unwrap_or_else(|| gossip.os.clone()),
+        addr: gossip.addr,
+        online: gossip.online || app_ready,
+        app_ready,
+        same_user: true,
+        device_info,
+    })
 }
 
 #[cfg(test)]
@@ -601,5 +1068,177 @@ mod tests {
         .expect("accepted transfer should complete");
 
         assert_eq!(fs::read(&saved[0]).await.unwrap(), b"top secret p2p payload");
+    }
+
+    #[tokio::test]
+    async fn add_manual_peer_discovers_peer_and_fetches_gossip() {
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tmp_b = tempfile::tempdir().unwrap();
+        let node_a = spawn_test_node("alpha", true, tmp_a.path().to_path_buf()).await;
+        let node_b = spawn_test_node("beta", true, tmp_b.path().to_path_buf()).await;
+
+        // Give node_b a gossip list by having it add node_a as a manual peer.
+        let status_b = node_b
+            .add_manual_peer(&node_a.listen_addr.to_string())
+            .await
+            .unwrap();
+        assert_eq!(status_b.addr, node_a.listen_addr);
+        assert_eq!(status_b.name, "alpha");
+        assert!(status_b.app_ready);
+
+        // node_a adds node_b by address, probes it, and fetches its gossip.
+        let mut rx_a = node_a.subscribe();
+        let status = node_a
+            .add_manual_peer(&node_b.listen_addr.to_string())
+            .await
+            .unwrap();
+        assert_eq!(status.addr, node_b.listen_addr);
+        assert_eq!(status.name, "beta");
+        assert!(status.online);
+        assert!(status.app_ready);
+        assert_eq!(status.device_info.as_ref().unwrap().name, "beta");
+
+        let saved = node_a.manual_peers().await;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].addr, node_b.listen_addr);
+
+        let peers = node_a.peers().await;
+        assert!(peers
+            .iter()
+            .any(|p| p.addr == node_b.listen_addr && p.app_ready));
+
+        let got_update = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(DropEvent::PeersUpdated(list)) = rx_a.recv().await {
+                    if list.iter().any(|p| p.addr == node_b.listen_addr) {
+                        return true;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(got_update, "expected PeersUpdated after add_manual_peer");
+
+        // Both nodes expose /v1/peers gossip.
+        let client = build_http_client();
+        let gossip_a = fetch_peer_gossip(&client, node_a.listen_addr)
+            .await
+            .expect("node_a gossip");
+        assert!(gossip_a
+            .iter()
+            .any(|p| p.addr == node_b.listen_addr && p.name == "beta"));
+
+        let gossip_b = fetch_peer_gossip(&client, node_b.listen_addr)
+            .await
+            .expect("node_b gossip");
+        assert!(gossip_b.iter().any(|p| {
+            p.name == "beta" && p.addr.port() == node_b.listen_addr.port()
+        }));
+
+        // Removal updates saved peers and the live peer list.
+        node_a.remove_manual_peer(node_b.listen_addr).await.unwrap();
+        assert!(node_a.manual_peers().await.is_empty());
+        assert!(node_a
+            .peers()
+            .await
+            .iter()
+            .all(|p| p.addr != node_b.listen_addr));
+    }
+
+    #[tokio::test]
+    async fn sender_base_url_resolves_routable_ip_when_bound_unspecified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let node = TaildropNode::start(NodeConfig {
+            bind_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+            port: 0,
+            config_dir: tmp.path().join("config"),
+            download_dir: tmp.path().join("downloads"),
+            device_name: Some("wildcard".into()),
+            auto_accept_default: true,
+            ephemeral_identity: true,
+        })
+        .await
+        .expect("start wildcard-bound node");
+
+        assert!(node.listen_addr.ip().is_unspecified());
+
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7331);
+        let url = node.sender_base_url_for(peer).await;
+        let host_port = url.strip_prefix("http://").expect("http scheme");
+        let advertised: SocketAddr = host_port.parse().expect("advertised socket addr");
+        assert_eq!(advertised.port(), node.listen_addr.port());
+        assert!(
+            !advertised.ip().is_unspecified(),
+            "must never advertise 0.0.0.0"
+        );
+        assert_eq!(advertised.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(
+            local_ip_for_peer(peer),
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+    }
+
+    #[tokio::test]
+    async fn wildcard_bound_node_transfers_file_to_peer() {
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tmp_b = tempfile::tempdir().unwrap();
+
+        let node_a = TaildropNode::start(NodeConfig {
+            bind_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+            port: 0,
+            config_dir: tmp_a.path().join("config"),
+            download_dir: tmp_a.path().join("downloads"),
+            device_name: Some("sender".into()),
+            auto_accept_default: true,
+            ephemeral_identity: true,
+        })
+        .await
+        .unwrap();
+        let node_b = spawn_test_node("receiver", true, tmp_b.path().to_path_buf()).await;
+        let mut rx_b = node_b.subscribe();
+
+        let src_file = tmp_a.path().join("wildcard.txt");
+        fs::write(&src_file, b"from 0.0.0.0").await.unwrap();
+
+        let resp = node_a
+            .send_files(node_b.listen_addr, "receiver".into(), vec![src_file])
+            .await
+            .unwrap();
+        assert_eq!(resp.status, OfferStatus::Accepted);
+
+        let saved = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(DropEvent::TransferCompleted { saved_paths, .. }) = rx_b.recv().await {
+                    return saved_paths;
+                }
+            }
+        })
+        .await
+        .expect("transfer from wildcard-bound sender should complete");
+        assert_eq!(fs::read(&saved[0]).await.unwrap(), b"from 0.0.0.0");
+    }
+
+    #[tokio::test]
+    async fn resolve_peer_target_handles_ip_and_hostname_forms() {
+        let with_port: SocketAddr = "100.64.0.2:7331".parse().unwrap();
+        assert_eq!(
+            resolve_peer_target("100.64.0.2:7331", DEFAULT_PORT)
+                .await
+                .unwrap(),
+            with_port
+        );
+        assert_eq!(
+            resolve_peer_target("100.64.0.2", DEFAULT_PORT)
+                .await
+                .unwrap(),
+            with_port
+        );
+
+        let host_port = resolve_peer_target("localhost:7332", DEFAULT_PORT)
+            .await
+            .unwrap();
+        assert_eq!(host_port.port(), 7332);
+        assert!(host_port.ip().is_loopback());
     }
 }

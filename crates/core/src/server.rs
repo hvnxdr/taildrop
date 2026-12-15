@@ -22,7 +22,7 @@ use crate::PROTOCOL_VERSION;
 use crate::client::pull_offer_files;
 use crate::identity::{DeviceIdentity, TrustPolicy, TrustStore};
 use crate::protocol::{
-    DeviceInfo, DropEvent, OfferPayload, OfferRequest, OfferResponse, OfferStatus,
+    DeviceInfo, DropEvent, GossipPeer, OfferPayload, OfferRequest, OfferResponse, OfferStatus,
 };
 
 #[derive(Clone)]
@@ -42,6 +42,8 @@ pub struct ServerState {
     pub outgoing_files: Arc<RwLock<HashMap<(Uuid, String), OutgoingFile>>>,
     pub pending_incoming: Arc<RwLock<HashMap<Uuid, OfferRequest>>>,
     pub pending_outgoing: Arc<RwLock<Vec<OfferRequest>>>,
+    /// Peers this node knows about, served over `GET /v1/peers` for peer gossip.
+    pub gossip_peers: Arc<RwLock<Vec<GossipPeer>>>,
     pub http_client: Client,
     pub events: broadcast::Sender<DropEvent>,
 }
@@ -74,6 +76,7 @@ impl ServerState {
 pub fn build_router(state: ServerState) -> Router {
     Router::new()
         .route("/v1/info", get(handle_info))
+        .route("/v1/peers", get(handle_peers))
         .route("/v1/offer", post(handle_offer))
         .route("/v1/transfers/{offer_id}/{file_id}", get(handle_transfer))
         .route("/v1/pending", get(handle_pending))
@@ -246,6 +249,11 @@ async fn handle_transfer(
 
 async fn handle_pending(State(state): State<ServerState>) -> Json<Vec<OfferRequest>> {
     let list = state.pending_outgoing.read().await.clone();
+    Json(list)
+}
+
+async fn handle_peers(State(state): State<ServerState>) -> Json<Vec<GossipPeer>> {
+    let list = state.gossip_peers.read().await.clone();
     Json(list)
 }
 

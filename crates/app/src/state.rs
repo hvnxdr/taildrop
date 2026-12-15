@@ -22,6 +22,7 @@ pub(crate) const DEFAULT_PORT: u16 = taildrop_core::DEFAULT_PORT;
 #[derive(Clone, Debug)]
 pub(crate) enum Command {
     RefreshPeers,
+    AddPeer(String),
     SendFiles {
         peer_addr: SocketAddr,
         peer_name: String,
@@ -92,6 +93,8 @@ pub(crate) struct State {
     pub(crate) selected: Option<SocketAddr>,
     pub(crate) records: Vec<DropRecord>,
     pub(crate) quick_send: TextEdit,
+    pub(crate) add_peer_open: bool,
+    pub(crate) add_peer_input: TextEdit,
     pub(crate) drop_hover: bool,
     pub(crate) notice: Option<Notice>,
 }
@@ -108,6 +111,8 @@ pub(crate) fn init() -> State {
         selected: None,
         records: Vec::new(),
         quick_send: TextEdit::new(""),
+        add_peer_open: false,
+        add_peer_input: TextEdit::new(""),
         drop_hover: false,
         notice: None,
     }
@@ -333,6 +338,23 @@ pub(crate) fn send_quick(s: &mut State) {
     }
 }
 
+pub(crate) fn toggle_add_peer(s: &mut State) {
+    s.add_peer_open = !s.add_peer_open;
+}
+
+pub(crate) fn submit_add_peer(s: &mut State) {
+    let target = s.add_peer_input.text.trim().to_string();
+    if target.is_empty() {
+        s.notice = Some(Notice::error("Enter a Tailscale IP or hostname."));
+        return;
+    }
+    if send_command(Command::AddPeer(target.clone())) {
+        s.notice = Some(Notice::info(format!("Adding {target}…")));
+    } else {
+        s.notice = Some(Notice::error("The live Taildrop service is not running in this view."));
+    }
+}
+
 pub(crate) fn accept_offer(s: &mut State, offer_id: Uuid) {
     if send_command(Command::AcceptOffer(offer_id)) {
         s.notice = None;
@@ -404,6 +426,7 @@ pub(crate) fn demo_scene(s: &mut State) {
     s.refreshing = false;
     s.drop_hover = false;
     s.notice = None;
+    s.add_peer_open = false;
 
     s.peers = vec![
         demo_peer(
@@ -526,4 +549,5 @@ pub(crate) fn demo_scene(s: &mut State) {
         ),
     ];
     s.quick_send = TextEdit::new("");
+    s.add_peer_input = TextEdit::new("");
 }

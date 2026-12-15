@@ -10,7 +10,9 @@ No central server, no accounts, no pairing passwords. Every device has a persist
 | --- | --- |
 | `crates/core` | `taildrop-core`: device identity and trust store, signed offer protocol, HTTP server/client with Range resume, Tailscale peer discovery, and the `TaildropNode` API. |
 | `crates/cli` | `taildrop` binary: `info`, `peers`, `daemon`, and `send` subcommands. |
-| `crates/app` | Rune desktop GUI (`taildrop-app`). |
+| `crates/app` | Rune GUI (`taildrop-app`) for Linux, macOS, Windows, and Android (`cdylib`). |
+| `android/` | Android manifest, `TaildropActivity`, and `TaildropForegroundService`. |
+| `scripts/` | Zero-Gradle Android APK builder (`scripts/build-android.sh`). |
 | `packaging/` | Background service templates for Linux and macOS. |
 
 ## Quick start
@@ -72,8 +74,27 @@ launchctl load -w ~/Library/LaunchAgents/dev.hvnxdr.taildrop.plist
 
 Logs: `/tmp/taildrop.out.log` and `/tmp/taildrop.err.log`.
 
+## Android build & install
+
+Build a signed `arm64-v8a` APK without Gradle (requires JDK 17, `kotlinc`, Android SDK 35 + NDK 27, and `rustup target add aarch64-linux-android`):
+
+```sh
+# Build signed release APK -> target/android/taildrop-arm64-v8a.apk
+./scripts/build-android.sh --abi arm64-v8a --release
+
+# Build and install directly to a connected phone via adb
+./scripts/build-android.sh --abi arm64-v8a --release --install
+```
+
+### Pairing Android over Tailscale
+
+1. Run `taildrop-app` or `taildrop daemon` on your desktop (e.g. `100.76.208.78:7331`).
+2. Open **Taildrop** on Android (ensure Tailscale is connected). A low-priority foreground notification keeps port `7331` listening in the background.
+3. Tap **+** in the top bar and enter your desktop's Tailscale IP or MagicDNS name once. Taildrop saves the peer and automatically pulls the rest of your tailnet peers via peer gossip (`GET /v1/peers`).
+4. Share files, photos, or links from any Android app via the native Android Share Sheet → **Taildrop**.
+
 ## Roadmap
 
-- **M1 — Desktop + CLI + Rune UI (current):** signed P2P offers, resumable transfers, peer discovery, `taildrop` CLI daemon, and Rune desktop app with tray support.
-- **M2 — Android:** Rune host, ForegroundService, Share Sheet integration, and Quick Settings Tile.
-- **M3 — Sync:** folder streaming, clipboard sync, and offline peer sync.
+- **M1 — Desktop + CLI + Rune UI (done):** signed P2P offers, resumable transfers, peer discovery & gossip, `taildrop` CLI daemon, and neutral Split Inspector Rune desktop app with tray & notifications.
+- **M2 — Android (done):** Rune Android host (`TaildropActivity`), `TaildropForegroundService` for 24/7 background receiving, Android Share Sheet (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`), responsive mobile UI, and zero-Gradle signed APK build.
+- **M3 — Polish:** folder streaming, clipboard sync, QR code pairing, and Quick Settings Tile.

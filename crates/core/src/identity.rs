@@ -194,12 +194,22 @@ impl TrustStore {
 }
 
 pub fn default_config_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("TAILDROP_CONFIG_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("taildrop")
 }
 
 pub fn default_download_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("TAILDROP_DOWNLOAD_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
     dirs::download_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."))

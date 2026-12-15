@@ -202,6 +202,41 @@ fn handle_command(
 ) {
     match command {
         Command::RefreshPeers => start_refresh(node, app, port, refresh_in_flight),
+        Command::AddPeer(target) => {
+            let node = node.clone();
+            let app = app.clone();
+            tokio::spawn(async move {
+                let target_label = target.trim().to_string();
+                match node.add_manual_peer(&target).await {
+                    Ok(status) => {
+                        let peers = node.peers().await;
+                        let tailscale_ip = node.tailscale_ip().await.map(|ip| ip.to_string());
+                        let addr = status.addr;
+                        let notice = if status.app_ready {
+                            Notice::success(format!("Paired with {}", status.name))
+                        } else {
+                            Notice::info(format!("Saved {} — not reachable yet", status.name))
+                        };
+                        app.update(move |s, tx| {
+                            tx.instant();
+                            let refreshing = s.refreshing;
+                            state::set_peers(s, peers, tailscale_ip, refreshing);
+                            s.selected = Some(addr);
+                            s.add_peer_open = false;
+                            s.add_peer_input.clear();
+                            s.notice = Some(notice);
+                        });
+                    }
+                    Err(err) => {
+                        let message = format!("Couldn't add {target_label}: {err}");
+                        app.update(move |s, tx| {
+                            tx.instant();
+                            s.notice = Some(Notice::error(message));
+                        });
+                    }
+                }
+            });
+        }
         Command::SendFiles {
             peer_addr,
             peer_name,

@@ -32,6 +32,11 @@ enum Command {
         #[arg(short, long, default_value_t = DEFAULT_PORT)]
         port: u16,
     },
+    /// Save a peer (ip[:port] or hostname[:port]) for discovery and pull its peer gossip.
+    AddPeer {
+        /// Peer hostname, Tailscale DNS name, or ip[:port].
+        target: String,
+    },
     /// Run the background P2P receiver daemon.
     Daemon {
         /// Explicit bind address (defaults to your Tailscale IPv4 on --port).
@@ -74,6 +79,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Info => cmd_info().await,
         Command::Peers { port } => cmd_peers(port).await,
+        Command::AddPeer { target } => cmd_add_peer(target).await,
         Command::Daemon {
             bind,
             port,
@@ -141,6 +147,33 @@ async fn cmd_peers(port: u16) -> Result<()> {
             if p.app_ready { "READY" } else { "-" }
         );
     }
+    Ok(())
+}
+
+async fn cmd_add_peer(target: String) -> Result<()> {
+    let node = TaildropNode::start(NodeConfig {
+        bind_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        port: 0,
+        ..NodeConfig::default()
+    })
+    .await?;
+
+    let status = node.add_manual_peer(&target).await?;
+    println!("Saved peer {} ({})", status.name, status.addr);
+    if let Some(info) = &status.device_info {
+        println!("Device ID:    {}", info.device_id);
+    }
+    println!(
+        "Taildrop:     {}",
+        if status.app_ready {
+            "READY"
+        } else if status.online {
+            "online"
+        } else {
+            "unreachable (saved for later)"
+        }
+    );
+    println!("Saved peers:  {}", node.manual_peers().await.len());
     Ok(())
 }
 

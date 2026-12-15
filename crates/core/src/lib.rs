@@ -2,6 +2,7 @@ pub mod client;
 pub mod identity;
 pub mod node;
 pub mod protocol;
+pub mod saved_peers;
 pub mod server;
 pub mod tailscale;
 
@@ -11,7 +12,8 @@ pub const PROTOCOL_VERSION: &str = "1";
 pub use identity::{DeviceIdentity, TrustPolicy, TrustStore};
 pub use node::{DropDirection, DropRecord, DropStatus, NodeConfig, TaildropNode};
 pub use protocol::{
-    DeviceInfo, DropEvent, FileMeta, OfferPayload, OfferRequest, OfferResponse, OfferStatus,
-    PeerStatus, TransferProgress,
+    DeviceInfo, DropEvent, FileMeta, GossipPeer, OfferPayload, OfferRequest, OfferResponse,
+    OfferStatus, PeerStatus, TransferProgress,
 };
+pub use saved_peers::{SavedPeer, SavedPeersStore};
 pub use tailscale::{TailscalePeer, TailscaleStatus};
