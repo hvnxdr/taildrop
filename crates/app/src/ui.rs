@@ -369,6 +369,10 @@ fn workspace(s: &State, n: Palette) -> El {
         })
         .child(workspace_header(s, n))
         .children(
+            s.settings_open
+                .then(|| settings_panel(s, n, "desktop-settings", 20.0, 20.0, 28.0)),
+        )
+        .children(
             s.notice
                 .as_ref()
                 .map(|notice| notice_banner(notice, n, 20.0, 20.0)),
@@ -453,6 +457,7 @@ fn workspace_header(s: &State, n: Palette) -> El {
                         ),
                 ),
         )
+        .child(settings_toggle_button(s, n, "desktop-settings-toggle", 28.0, 6.0, 15.0))
 }
 
 fn notice_banner(notice: &Notice, n: Palette, pad_left: f32, pad_right: f32) -> El {
@@ -960,6 +965,10 @@ fn mobile_view(s: &State, cx: &mut Cx<State>, n: Palette) -> El {
         .fill(n.bg)
         .child(mobile_top_bar(s, n, top, left, right))
         .children(
+            s.settings_open
+                .then(|| settings_panel(s, n, "mobile-settings", 14.0 + left, 10.0 + right, 32.0)),
+        )
+        .children(
             s.add_peer_open
                 .then(|| add_peer_bar(s, n, "mobile-add-peer", 12.0 + left, 12.0 + right, 36.0)),
         )
@@ -1061,8 +1070,119 @@ fn mobile_top_bar(s: &State, n: Palette, top: f32, left: f32, right: f32) -> El 
                             36.0,
                             8.0,
                             |s: &mut State, _tx: &mut Tx| state::request_refresh(s),
+                        ))
+                        .child(settings_toggle_button(
+                            s,
+                            n,
+                            "mobile-settings-toggle",
+                            36.0,
+                            8.0,
+                            17.0,
                         )),
                 ),
+        )
+}
+
+fn settings_toggle_button(
+    s: &State,
+    n: Palette,
+    key: &str,
+    size: f32,
+    corner: f32,
+    icon_size: f32,
+) -> El {
+    let has_update = s.available_update.is_some();
+    let label = if has_update {
+        "Settings (update available)"
+    } else {
+        "Settings"
+    };
+    let color = if s.settings_open || has_update {
+        n.ink
+    } else {
+        n.ink_2
+    };
+    let icon = if has_update {
+        download_icon(color, icon_size)
+    } else {
+        settings_icon(color, icon_size)
+    };
+    icon_button(
+        key,
+        label,
+        icon,
+        n,
+        IconTone::Ghost,
+        size,
+        corner,
+        |s: &mut State, _tx: &mut Tx| state::toggle_settings(s),
+    )
+}
+
+fn settings_panel(
+    s: &State,
+    n: Palette,
+    key: &str,
+    pad_left: f32,
+    pad_right: f32,
+    btn_height: f32,
+) -> El {
+    let version_line = match &s.available_update {
+        Some(next) => format!("v{} → v{} available", s.app_version, next),
+        None => format!("v{}", s.app_version),
+    };
+    row()
+        .key(key)
+        .w_full()
+        .pl(pad_left)
+        .pr(pad_right)
+        .py(10.0)
+        .gap(10.0)
+        .items_center()
+        .justify_between()
+        .fill(n.bg_subtle)
+        .border_sides([0.0, 0.0, 1.0, 0.0], n.line)
+        .child(
+            col()
+                .gap(2.0)
+                .min_w(0.0)
+                .grow(1.0)
+                .child(
+                    text("Settings")
+                        .font(TextStyle::new(11.0, 600.0))
+                        .color(n.ink_3)
+                        .max_lines(1),
+                )
+                .child(
+                    text(version_line)
+                        .font(TextStyle::new(12.5, 500.0).mono())
+                        .color(n.ink)
+                        .max_lines(1),
+                ),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .items_center()
+                .child(solid_button_h(
+                    format!("{key}-update-now"),
+                    "Update now",
+                    btn_height,
+                    n,
+                    |s: &mut State, tx: &mut Tx| state::trigger_update_now(s, tx),
+                ))
+                .child(icon_button(
+                    format!("{key}-close"),
+                    "Close settings",
+                    close_icon(n.ink_3, 14.0),
+                    n,
+                    IconTone::Ghost,
+                    btn_height,
+                    6.0,
+                    |s: &mut State, _tx: &mut Tx| {
+                        s.settings_open = false;
+                    },
+                )),
         )
 }
 
@@ -1402,6 +1522,26 @@ fn close_icon(color: Color, size: f32) -> El {
     let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(
         "M4.25 4.25l7.5 7.5M11.75 4.25l-7.5 7.5",
         1.5,
+        LineCap::Round,
+        color,
+    );
+    icon_canvas(shape, size)
+}
+
+fn settings_icon(color: Color, size: f32) -> El {
+    let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(
+        "M8 5.75a2.25 2.25 0 1 0 0 4.5a2.25 2.25 0 1 0 0-4.5M8 2.25v1.5M8 12.25v1.5M2.25 8h1.5M12.25 8h1.5M3.93 3.93l1.06 1.06M11.01 11.01l1.06 1.06M12.07 3.93l-1.06 1.06M4.99 11.01l-1.06 1.06",
+        1.4,
+        LineCap::Round,
+        color,
+    );
+    icon_canvas(shape, size)
+}
+
+fn download_icon(color: Color, size: f32) -> El {
+    let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(
+        "M8 2.5v7.5M5 7.25L8 10.25l3-3M2.75 11.75v1a1.25 1.25 0 0 0 1.25 1.25h8a1.25 1.25 0 0 0 1.25-1.25v-1",
+        1.45,
         LineCap::Round,
         color,
     );

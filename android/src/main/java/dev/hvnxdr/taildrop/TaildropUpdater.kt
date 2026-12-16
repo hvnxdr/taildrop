@@ -39,6 +39,7 @@ object TaildropUpdater {
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 20_000
     internal const val UPDATE_APK_NAME = "taildrop-update.apk"
+    internal const val UPDATE_AVAILABLE_FILE = ".update-available"
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val checking = AtomicBoolean(false)
@@ -61,23 +62,55 @@ object TaildropUpdater {
         val sizeBytes: Long,
     )
 
-    fun checkForUpdates(activity: Activity, force: Boolean = false) {
+    fun checkForUpdates(
+        activity: Activity,
+        force: Boolean = false,
+        notifyIfUpToDate: Boolean = false,
+    ) {
         val now = System.currentTimeMillis()
         if (!force && now - lastCheckMs < CHECK_COOLDOWN_MS) return
         if (!checking.compareAndSet(false, true)) return
-        lastCheckMs = now
 
         val activityRef = WeakReference(activity)
         val currentVersion = installedVersionName(activity)
 
         Thread({
             try {
-                val release = fetchLatestRelease(currentVersion) ?: return@Thread
-                if (!force && release.tagName == dismissedTagInSession) return@Thread
-                if (compareVersions(release.version, currentVersion) <= 0) {
-                    Log.d(TAG, "Up to date ($currentVersion >= ${release.version})")
+                val release = fetchLatestRelease(currentVersion)
+                if (release == null) {
+                    if (notifyIfUpToDate) {
+                        mainHandler.post {
+                            activityRef.get()?.let { act ->
+                                Toast.makeText(
+                                    act,
+                                    "No update release found",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        }
+                    }
                     return@Thread
                 }
+                lastCheckMs = System.currentTimeMillis()
+                if (!force && release.tagName == dismissedTagInSession) return@Thread
+                if (compareVersions(release.version, currentVersion) <= 0) {
+                    writeAvailableUpdate(activityRef.get(), null)
+                    Log.d(TAG, "Up to date ($currentVersion >= ${release.version})")
+                    if (notifyIfUpToDate) {
+                        mainHandler.post {
+                            activityRef.get()?.let { act ->
+                                Toast.makeText(
+                                    act,
+                                    "Taildrop v$currentVersion is up to date",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        }
+                    }
+                    return@Thread
+                }
+
+                writeAvailableUpdate(activityRef.get(), release.version)
 
                 mainHandler.post {
                     val act = activityRef.get()
@@ -87,6 +120,17 @@ object TaildropUpdater {
                 }
             } catch (e: Throwable) {
                 Log.d(TAG, "Update check skipped: ${e.message}")
+                if (notifyIfUpToDate) {
+                    mainHandler.post {
+                        activityRef.get()?.let { act ->
+                            Toast.makeText(
+                                act,
+                                "Couldn't check for updates",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    }
+                }
             } finally {
                 checking.set(false)
             }
@@ -108,7 +152,7 @@ object TaildropUpdater {
         installApk(activity, apk)
     }
 
-    private fun installedVersionName(activity: Activity): String {
+    internal fun installedVersionName(activity: Activity): String {
         return try {
             val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 activity.packageManager.getPackageInfo(
@@ -122,6 +166,20 @@ object TaildropUpdater {
             info.versionName?.trim().orEmpty().ifEmpty { "0.0.0" }
         } catch (_: Throwable) {
             "0.0.0"
+        }
+    }
+
+    private fun writeAvailableUpdate(activity: Activity?, version: String?) {
+        val act = activity ?: return
+        try {
+            val marker = File(File(act.filesDir, "config"), UPDATE_AVAILABLE_FILE)
+            if (version.isNullOrBlank()) {
+                marker.delete()
+            } else {
+                marker.parentFile?.mkdirs()
+                marker.writeText(version)
+            }
+        } catch (_: Throwable) {
         }
     }
 

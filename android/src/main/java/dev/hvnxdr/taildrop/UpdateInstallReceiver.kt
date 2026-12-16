@@ -43,6 +43,7 @@ class UpdateInstallReceiver : BroadcastReceiver() {
 
             PackageInstaller.STATUS_SUCCESS -> {
                 File(context.cacheDir, TaildropUpdater.UPDATE_APK_NAME).delete()
+                File(File(context.filesDir, "config"), TaildropUpdater.UPDATE_AVAILABLE_FILE).delete()
                 Toast.makeText(context, "Taildrop updated", Toast.LENGTH_SHORT).show()
             }
 

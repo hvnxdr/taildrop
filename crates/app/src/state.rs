@@ -114,6 +114,8 @@ impl Notice {
 
 pub(crate) struct State {
     pub(crate) device_name: String,
+    pub(crate) app_version: String,
+    pub(crate) available_update: Option<String>,
     pub(crate) listen_addr: Option<String>,
     pub(crate) tailscale_ip: Option<String>,
     pub(crate) listening: bool,
@@ -125,14 +127,38 @@ pub(crate) struct State {
     pub(crate) quick_send: TextEdit,
     pub(crate) add_peer_open: bool,
     pub(crate) add_peer_input: TextEdit,
+    pub(crate) settings_open: bool,
     pub(crate) pending_share: Option<PendingShare>,
     pub(crate) drop_hover: bool,
     pub(crate) notice: Option<Notice>,
 }
 
+pub(crate) fn current_app_version() -> String {
+    std::env::var("TAILDROP_APP_VERSION")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+}
+
+pub(crate) fn read_available_update(installed: &str) -> Option<String> {
+    let dir = std::env::var_os("TAILDROP_CONFIG_DIR")?;
+    let path = PathBuf::from(dir).join(".update-available");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let ver = raw.trim().trim_start_matches(['v', 'V']);
+    if ver.is_empty() || ver == installed.trim_start_matches(['v', 'V']) {
+        return None;
+    }
+    Some(ver.to_string())
+}
+
 pub(crate) fn init() -> State {
+    let app_version = current_app_version();
+    let available_update = read_available_update(&app_version);
     State {
         device_name: default_device_name(),
+        app_version,
+        available_update,
         listen_addr: None,
         tailscale_ip: None,
         listening: false,
@@ -144,6 +170,7 @@ pub(crate) fn init() -> State {
         quick_send: TextEdit::new(""),
         add_peer_open: false,
         add_peer_input: TextEdit::new(""),
+        settings_open: false,
         pending_share: None,
         drop_hover: false,
         notice: None,
@@ -294,11 +321,41 @@ pub(crate) fn apply_drop_event(s: &mut State, event: &DropEvent) {
 }
 
 pub(crate) fn request_refresh(s: &mut State) {
+    s.available_update = read_available_update(&s.app_version);
     if send_command(Command::RefreshPeers) {
         s.refreshing = true;
         s.notice = None;
     } else {
         s.notice = Some(Notice::error("The live Taildrop service is not running in this view."));
+    }
+}
+
+pub(crate) fn toggle_settings(s: &mut State) {
+    s.settings_open = !s.settings_open;
+    if s.settings_open {
+        s.add_peer_open = false;
+        s.available_update = read_available_update(&s.app_version);
+    }
+}
+
+pub(crate) fn trigger_update_now(s: &mut State, tx: &mut rune::Tx) {
+    if let Some(dir) = std::env::var_os("TAILDROP_CONFIG_DIR") {
+        let signal = PathBuf::from(dir).join(".check-update");
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        match std::fs::write(&signal, stamp.to_string()) {
+            Ok(()) => {
+                s.notice = Some(Notice::info("Checking for updates…"));
+            }
+            Err(err) => {
+                s.notice = Some(Notice::error(format!("Couldn't trigger update check: {err}")));
+            }
+        }
+    } else {
+        let _ = tx.open_url("https://github.com/hvnxdr/taildrop/releases/latest");
+        s.notice = Some(Notice::info("Opened GitHub Releases."));
     }
 }
 

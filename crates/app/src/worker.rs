@@ -135,6 +135,7 @@ async fn sync_ui_state(node: &TaildropNode, app: &UiSlot) {
         s.listen_addr = Some(listen_addr);
         s.listening = true;
         s.startup_error = None;
+        s.available_update = state::read_available_update(&s.app_version);
         let refreshing = s.refreshing;
         state::set_peers(s, peers, tailscale_ip, refreshing);
         state::merge_records(s, records);
@@ -245,6 +246,7 @@ async fn refresh_now(node: &TaildropNode, app: &UiSlot, port: u16) {
             let app = app.clone();
             app.update(move |s, tx| {
                 tx.instant();
+                s.available_update = state::read_available_update(&s.app_version);
                 state::set_peers(s, peers, tailscale_ip, false);
                 state::merge_records(s, records);
             });
