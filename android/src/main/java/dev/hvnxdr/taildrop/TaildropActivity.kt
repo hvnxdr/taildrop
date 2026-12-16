@@ -42,6 +42,12 @@ class TaildropActivity : RuneActivity() {
         }
 
         startForegroundService(Intent(this, TaildropForegroundService::class.java))
+        TaildropUpdater.checkForUpdates(this)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        TaildropUpdater.resumePendingInstall(this)
     }
 
     private fun detectTailscaleIpv4(): String? {

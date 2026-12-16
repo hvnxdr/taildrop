@@ -4,6 +4,8 @@
 #   --release                  Build the native library with Cargo's release profile (default)
 #   --debug                    Build the native library with Cargo's debug profile
 #   --abi arm64-v8a|x86_64     Target Android ABI (default: arm64-v8a)
+#   --version-name <semver>    Override android:versionName in the packaged APK
+#   --version-code <int>       Override android:versionCode in the packaged APK
 #   --install                  Install the APK with adb and launch TaildropActivity
 #   -h, --help                 Show this help
 set -euo pipefail
@@ -12,6 +14,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PROFILE="release"
 CARGO_PROFILE_ARGS=(--release)
 ABI="arm64-v8a"
+VERSION_NAME="${TAILDROP_VERSION_NAME:-}"
+VERSION_CODE="${TAILDROP_VERSION_CODE:-}"
 INSTALL=0
 PKG="taildrop-app"
 LIB_STEM="taildrop_app"
@@ -37,9 +41,27 @@ while [ "$#" -gt 0 ]; do
       ABI="$1"
       ;;
     --abi=*) ABI="${1#--abi=}" ;;
+    --version-name)
+      if [ "$#" -lt 2 ]; then
+        echo "missing value for --version-name" >&2
+        exit 2
+      fi
+      shift
+      VERSION_NAME="$1"
+      ;;
+    --version-name=*) VERSION_NAME="${1#--version-name=}" ;;
+    --version-code)
+      if [ "$#" -lt 2 ]; then
+        echo "missing value for --version-code" >&2
+        exit 2
+      fi
+      shift
+      VERSION_CODE="$1"
+      ;;
+    --version-code=*) VERSION_CODE="${1#--version-code=}" ;;
     --install) INSTALL=1 ;;
     -h|--help)
-      sed -n '2,8p' "$0"
+      sed -n '2,10p' "$0"
       exit 0
       ;;
     *)
@@ -303,7 +325,19 @@ rm -rf "$OUT"
 mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/apk/lib/$ABI" "$ANDROID_OUT"
 
 echo "Linking Android manifest..."
-"$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest "$SRC_MANIFEST" -o "$OUT/unaligned.apk"
+AAPT_VERSION_ARGS=()
+if [ -n "$VERSION_NAME" ] || [ -n "$VERSION_CODE" ]; then
+  AAPT_VERSION_ARGS+=(--replace-version)
+  if [ -n "$VERSION_NAME" ]; then
+    AAPT_VERSION_ARGS+=(--version-name "$VERSION_NAME")
+  fi
+  if [ -n "$VERSION_CODE" ]; then
+    AAPT_VERSION_ARGS+=(--version-code "$VERSION_CODE")
+  fi
+fi
+"$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest "$SRC_MANIFEST" \
+  ${AAPT_VERSION_ARGS[@]+"${AAPT_VERSION_ARGS[@]}"} \
+  -o "$OUT/unaligned.apk"
 
 echo "Compiling Kotlin host (dev.rune + dev.hvnxdr.taildrop)..."
 shopt -s nullglob
@@ -347,21 +381,34 @@ fi
 
 "$BUILD_TOOLS/zipalign" -f -P 16 4 "$OUT/unaligned.apk" "$OUT/aligned.apk"
 
-KEYSTORE="$ANDROID_OUT/debug.keystore"
+DEFAULT_PERSISTENT_KEYSTORE="${XDG_CONFIG_HOME:-$HOME/.config}/taildrop/android.keystore"
+LEGACY_KEYSTORE="$ANDROID_OUT/debug.keystore"
+KEYSTORE="${TAILDROP_KEYSTORE_PATH:-$DEFAULT_PERSISTENT_KEYSTORE}"
+KEYSTORE_PASS="${TAILDROP_KEYSTORE_PASS:-android}"
+KEY_ALIAS="${TAILDROP_KEY_ALIAS:-androiddebugkey}"
+KEY_PASS="${TAILDROP_KEY_PASS:-$KEYSTORE_PASS}"
+
+if [ -z "${TAILDROP_KEYSTORE_PATH:-}" ] && [ ! -f "$KEYSTORE" ] && [ -f "$LEGACY_KEYSTORE" ]; then
+  mkdir -p "$(dirname "$KEYSTORE")"
+  cp "$LEGACY_KEYSTORE" "$KEYSTORE"
+fi
+
 if [ ! -f "$KEYSTORE" ]; then
+  mkdir -p "$(dirname "$KEYSTORE")"
   keytool -genkeypair -noprompt \
     -keystore "$KEYSTORE" \
-    -storepass android -keypass android \
-    -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
-    -dname "CN=Taildrop Debug,O=Taildrop,C=US" >/dev/null 2>&1
+    -storepass "$KEYSTORE_PASS" -keypass "$KEY_PASS" \
+    -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+    -dname "CN=Taildrop,O=Taildrop,C=US" >/dev/null 2>&1
 fi
 
 APK="$OUT/taildrop-${ABI}.apk"
 FINAL_APK="$ANDROID_OUT/taildrop-${ABI}.apk"
 "$BUILD_TOOLS/apksigner" sign \
   --ks "$KEYSTORE" \
-  --ks-pass pass:android \
-  --key-pass pass:android \
+  --ks-key-alias "$KEY_ALIAS" \
+  --ks-pass "pass:$KEYSTORE_PASS" \
+  --key-pass "pass:$KEY_PASS" \
   --out "$APK" "$OUT/aligned.apk"
 "$BUILD_TOOLS/apksigner" verify "$APK"
 "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
