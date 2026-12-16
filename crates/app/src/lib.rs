@@ -24,6 +24,10 @@ fn on_open_files(s: &mut state::State, paths: &[std::path::PathBuf], _tx: &mut r
     state::send_files(s, paths.to_vec());
 }
 
+fn on_share(s: &mut state::State, content: rune::SharedContent, _tx: &mut rune::Tx) {
+    state::receive_share(s, content);
+}
+
 fn app_spec(size: (f32, f32), min_size: Option<(f32, f32)>) -> AppSpec<state::State> {
     AppSpec::<state::State> {
         min_size,
@@ -51,6 +55,7 @@ pub fn run_desktop() {
 
     let mut app = App::new(spec)
         .on_open_files(on_open_files)
+        .on_share(on_share)
         .keep_running()
         .release_gpu_when_closed();
     if background {
@@ -86,7 +91,9 @@ pub fn start_android() {
     }
 
     let spec = app_spec((390.0, 844.0), None);
-    let app = App::new(spec).on_open_files(on_open_files);
+    let app = App::new(spec)
+        .on_open_files(on_open_files)
+        .on_share(on_share);
     let handle = app.handle();
 
     worker::start_or_attach(handle);

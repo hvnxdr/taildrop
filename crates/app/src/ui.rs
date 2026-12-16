@@ -10,7 +10,7 @@ use rune::{
 use taildrop_core::protocol::format_bytes;
 use taildrop_core::{DropDirection, DropRecord, DropStatus, OfferPayload, PeerStatus};
 
-use crate::state::{self, Notice, NoticeKind, State};
+use crate::state::{self, Notice, NoticeKind, PendingShare, State};
 
 /// Shared fixed heights for headers and footers so both horizontal hairlines
 /// align seamlessly across the sidebar and workspace panes.
@@ -373,6 +373,11 @@ fn workspace(s: &State, n: Palette) -> El {
                 .as_ref()
                 .map(|notice| notice_banner(notice, n, 20.0, 20.0)),
         )
+        .children(
+            s.pending_share
+                .as_ref()
+                .map(|share| pending_share_bar(s, share, n, 20.0, 20.0)),
+        )
         .child(
             col()
                 .key("feed")
@@ -480,6 +485,106 @@ fn notice_banner(notice: &Notice, n: Palette, pad_left: f32, pad_right: f32) -> 
                 .color(n.ink)
                 .max_lines(2),
         )
+}
+
+fn pending_share_bar(
+    s: &State,
+    share: &PendingShare,
+    n: Palette,
+    pad_left: f32,
+    pad_right: f32,
+) -> El {
+    let (kicker, summary, ready) = match share {
+        PendingShare::PreparingFiles { count, .. } => {
+            let what = if *count == 1 {
+                "Preparing 1 file…".to_string()
+            } else {
+                format!("Preparing {count} files…")
+            };
+            ("Share".to_string(), what, false)
+        }
+        PendingShare::Files { paths, summary, .. } => {
+            let kicker = if paths.len() == 1 {
+                "Shared file".to_string()
+            } else {
+                format!("{} shared files", paths.len())
+            };
+            (kicker, summary.clone(), true)
+        }
+        PendingShare::Link { url, title } => (
+            "Shared link".to_string(),
+            title.clone().unwrap_or_else(|| url.clone()),
+            true,
+        ),
+        PendingShare::Text { text } => (
+            "Shared note".to_string(),
+            text.replace('\n', " "),
+            true,
+        ),
+    };
+
+    let target_peer = s.selected_peer().filter(|peer| peer.app_ready);
+    let action_label = match target_peer {
+        Some(peer) => format!("Send to {}", peer.name),
+        None => "Pick a device".to_string(),
+    };
+
+    let mut actions = row().gap(4.0).items_center();
+    if ready && target_peer.is_some() {
+        actions = actions.child(solid_button(
+            "pending-share-send",
+            action_label,
+            n,
+            |s: &mut State, _tx: &mut Tx| state::send_pending_share(s),
+        ));
+    } else if ready {
+        actions = actions.child(
+            text(action_label)
+                .font(TextStyle::new(11.5, 500.0))
+                .color(n.ink_3),
+        );
+    }
+    actions = actions.child(icon_button(
+        "pending-share-dismiss",
+        "Dismiss share",
+        close_icon(n.ink_2, 14.0),
+        n,
+        IconTone::Ghost,
+        28.0,
+        6.0,
+        |s: &mut State, _tx: &mut Tx| state::dismiss_pending_share(s),
+    ));
+
+    row()
+        .key("pending-share")
+        .w_full()
+        .pl(pad_left)
+        .pr(pad_right)
+        .py(10.0)
+        .gap(10.0)
+        .items_center()
+        .justify_between()
+        .fill(n.bg_subtle)
+        .border_sides([0.0, 0.0, 1.0, 0.0], n.line)
+        .child(
+            col()
+                .gap(2.0)
+                .min_w(0.0)
+                .grow(1.0)
+                .child(
+                    text(kicker)
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(n.ink_3)
+                        .max_lines(1),
+                )
+                .child(
+                    text(summary)
+                        .font(TextStyle::new(12.5, 500.0))
+                        .color(n.ink)
+                        .max_lines(1),
+                ),
+        )
+        .child(actions)
 }
 
 fn feed_empty_state(s: &State, n: Palette) -> El {
@@ -864,6 +969,11 @@ fn mobile_view(s: &State, cx: &mut Cx<State>, n: Palette) -> El {
                 .map(|notice| notice_banner(notice, n, 14.0 + left, 14.0 + right)),
         )
         .child(mobile_peer_strip(s, n, left, right))
+        .children(
+            s.pending_share
+                .as_ref()
+                .map(|share| pending_share_bar(s, share, n, 14.0 + left, 10.0 + right)),
+        )
         .child(
             col()
                 .key("mobile-feed")

@@ -1,12 +1,12 @@
 //! Background Tokio runtime that owns the Taildrop node, drains its events and feeds the UI.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use rune::AppHandle;
+use rune::{AppHandle, FileHandle};
 use rune_notify::Notification;
 use taildrop_core::{
     DropEvent, NodeConfig, OfferPayload, OfferResponse, OfferStatus, TaildropNode,
@@ -15,7 +15,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::UnboundedReceiver;
 use uuid::Uuid;
 
-use crate::state::{self, Command, Notice, QuickPayload, State};
+use crate::state::{self, Command, Notice, PendingShare, QuickPayload, State};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
@@ -318,6 +318,52 @@ fn handle_command(
                 }
             });
         }
+        Command::StageSharedFiles { id, files } => {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let staged = tokio::task::spawn_blocking(move || stage_shared_files(id, &files)).await;
+                match staged {
+                    Ok(Ok((paths, summary))) => {
+                        app.update(move |s, tx| {
+                            tx.instant();
+                            let matches_id = matches!(
+                                &s.pending_share,
+                                Some(PendingShare::PreparingFiles { id: cur, .. }) if *cur == id
+                            );
+                            if matches_id {
+                                s.pending_share = Some(PendingShare::Files { id, paths, summary });
+                            }
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        let message = format!("Couldn't read shared files: {err}");
+                        app.update(move |s, tx| {
+                            tx.instant();
+                            if matches!(
+                                &s.pending_share,
+                                Some(PendingShare::PreparingFiles { id: cur, .. }) if *cur == id
+                            ) {
+                                s.pending_share = None;
+                            }
+                            s.notice = Some(Notice::error(message));
+                        });
+                    }
+                    Err(err) => {
+                        let message = format!("Couldn't stage shared files: {err}");
+                        app.update(move |s, tx| {
+                            tx.instant();
+                            if matches!(
+                                &s.pending_share,
+                                Some(PendingShare::PreparingFiles { id: cur, .. }) if *cur == id
+                            ) {
+                                s.pending_share = None;
+                            }
+                            s.notice = Some(Notice::error(message));
+                        });
+                    }
+                }
+            });
+        }
         Command::SendFiles {
             peer_addr,
             peer_name,
@@ -351,9 +397,9 @@ fn handle_command(
             let app = app.clone();
             tokio::spawn(async move {
                 let (what, result) = match payload {
-                    QuickPayload::Link(url) => (
+                    QuickPayload::Link { url, title } => (
                         "link",
-                        node.send_link(peer_addr, peer_name.clone(), url, None).await,
+                        node.send_link(peer_addr, peer_name.clone(), url, title).await,
                     ),
                     QuickPayload::Text(text) => (
                         "message",
@@ -484,6 +530,87 @@ fn post(note: Notification) {
     if !rune_notify::post(&note) {
         tracing::debug!("desktop notification not posted (notifications unavailable or disabled)");
     }
+}
+
+fn stage_shared_files(id: Uuid, handles: &[FileHandle]) -> anyhow::Result<(Vec<PathBuf>, String)> {
+    let staging_dir = taildrop_core::identity::default_config_dir()
+        .join("staging")
+        .join(id.to_string());
+    let mut paths = Vec::with_capacity(handles.len());
+    let mut names = Vec::with_capacity(handles.len());
+    let mut created_dir = false;
+
+    for (idx, handle) in handles.iter().enumerate() {
+        if let Some(existing) = handle.path() {
+            paths.push(existing.to_path_buf());
+            names.push(handle.name().to_string());
+            continue;
+        }
+
+        if !created_dir {
+            std::fs::create_dir_all(&staging_dir)?;
+            created_dir = true;
+        }
+
+        let raw_name = sanitize_file_name(handle.name(), idx);
+        let dest = unique_staging_path(&staging_dir, &raw_name);
+        let mut reader = handle.reader()?;
+        let mut writer = std::fs::File::create(&dest)?;
+        std::io::copy(&mut reader, &mut writer)?;
+        names.push(raw_name);
+        paths.push(dest);
+    }
+
+    let summary = match names.as_slice() {
+        [] => "Files".to_string(),
+        [only] => only.clone(),
+        [first, rest @ ..] => format!("{first} + {} more", rest.len()),
+    };
+    Ok((paths, summary))
+}
+
+fn sanitize_file_name(raw: &str, idx: usize) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | '\0' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        format!("shared-file-{}", idx + 1)
+    } else {
+        cleaned
+    }
+}
+
+fn unique_staging_path(dir: &Path, name: &str) -> PathBuf {
+    let candidate = dir.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let ext = Path::new(name).extension().and_then(|e| e.to_str());
+    for n in 1..1000 {
+        let alt = match ext {
+            Some(ext) => format!("{stem}-{n}.{ext}"),
+            None => format!("{stem}-{n}"),
+        };
+        let path = dir.join(alt);
+        if !path.exists() {
+            return path;
+        }
+    }
+    dir.join(format!("{}-{name}", Uuid::new_v4()))
 }
 
 fn summarize_paths(paths: &[std::path::PathBuf]) -> String {

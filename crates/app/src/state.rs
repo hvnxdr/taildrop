@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rune::TextEdit;
+use rune::{FileHandle, SharedContent, TextEdit};
 use taildrop_core::identity::default_device_name;
 use taildrop_core::{
     DropDirection, DropEvent, DropRecord, DropStatus, FileMeta, OfferPayload, OfferRequest,
@@ -19,11 +19,15 @@ pub(crate) const APP_ID: &str = "dev.taildrop.Taildrop";
 pub(crate) const DEFAULT_PORT: u16 = taildrop_core::DEFAULT_PORT;
 
 /// Messages between the Rune UI thread and the Tokio node thread.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) enum Command {
     SyncUi,
     RefreshPeers,
     AddPeer(String),
+    StageSharedFiles {
+        id: Uuid,
+        files: Vec<FileHandle>,
+    },
     SendFiles {
         peer_addr: SocketAddr,
         peer_name: String,
@@ -40,8 +44,30 @@ pub(crate) enum Command {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum QuickPayload {
-    Link(String),
+    Link { url: String, title: Option<String> },
     Text(String),
+}
+
+/// Content shared into Taildrop from another app (e.g. Android Share Sheet),
+/// waiting for the user to confirm or pick a target device.
+#[derive(Clone, Debug)]
+pub(crate) enum PendingShare {
+    PreparingFiles {
+        id: Uuid,
+        count: usize,
+    },
+    Files {
+        id: Uuid,
+        paths: Vec<PathBuf>,
+        summary: String,
+    },
+    Link {
+        url: String,
+        title: Option<String>,
+    },
+    Text {
+        text: String,
+    },
 }
 
 /// Auto-detect a URL versus plain text for the Quick Send bar.
@@ -50,7 +76,10 @@ pub(crate) fn classify_quick(input: &str) -> QuickPayload {
     let is_url = (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
         && !trimmed.chars().any(char::is_whitespace);
     if is_url {
-        QuickPayload::Link(trimmed.to_string())
+        QuickPayload::Link {
+            url: trimmed.to_string(),
+            title: None,
+        }
     } else {
         QuickPayload::Text(trimmed.to_string())
     }
@@ -96,6 +125,7 @@ pub(crate) struct State {
     pub(crate) quick_send: TextEdit,
     pub(crate) add_peer_open: bool,
     pub(crate) add_peer_input: TextEdit,
+    pub(crate) pending_share: Option<PendingShare>,
     pub(crate) drop_hover: bool,
     pub(crate) notice: Option<Notice>,
 }
@@ -114,6 +144,7 @@ pub(crate) fn init() -> State {
         quick_send: TextEdit::new(""),
         add_peer_open: false,
         add_peer_input: TextEdit::new(""),
+        pending_share: None,
         drop_hover: false,
         notice: None,
     }
@@ -323,7 +354,7 @@ pub(crate) fn send_quick(s: &mut State) {
     }
     let payload = classify_quick(&input);
     let what = match &payload {
-        QuickPayload::Link(_) => "link",
+        QuickPayload::Link { .. } => "link",
         QuickPayload::Text(_) => "message",
     };
     let queued = send_command(Command::SendQuick {
@@ -336,6 +367,114 @@ pub(crate) fn send_quick(s: &mut State) {
         s.notice = Some(Notice::info(format!("Sending {what} to {}…", peer.name)));
     } else {
         s.notice = Some(Notice::error("The live Taildrop service is not running in this view."));
+    }
+}
+
+pub(crate) fn receive_share(s: &mut State, content: SharedContent) {
+    if content.is_empty() {
+        return;
+    }
+    if !content.files.is_empty() {
+        let id = Uuid::new_v4();
+        let count = content.files.len();
+        s.pending_share = Some(PendingShare::PreparingFiles { id, count });
+        s.notice = None;
+        if !send_command(Command::StageSharedFiles {
+            id,
+            files: content.files,
+        }) {
+            s.pending_share = None;
+            s.notice = Some(Notice::error("The live Taildrop service is not running in this view."));
+        }
+        return;
+    }
+
+    let text = content
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .or_else(|| content.subject.as_deref().map(str::trim).filter(|t| !t.is_empty()));
+    let Some(text) = text else {
+        return;
+    };
+
+    let subject = content
+        .subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && *t != text)
+        .map(ToOwned::to_owned);
+
+    s.pending_share = Some(match classify_quick(text) {
+        QuickPayload::Link { url, .. } => PendingShare::Link {
+            url,
+            title: subject,
+        },
+        QuickPayload::Text(text) => PendingShare::Text { text },
+    });
+    s.notice = None;
+}
+
+pub(crate) fn dismiss_pending_share(s: &mut State) {
+    s.pending_share = None;
+}
+
+pub(crate) fn send_pending_share(s: &mut State) {
+    let Some(share) = s.pending_share.clone() else {
+        return;
+    };
+    if matches!(share, PendingShare::PreparingFiles { .. }) {
+        return;
+    }
+    let Some(peer) = s.selected_peer().cloned() else {
+        s.notice = Some(Notice::error("Select a nearby peer first."));
+        return;
+    };
+    if !peer.app_ready {
+        s.notice = Some(Notice::error(format!(
+            "{} isn't ready to receive drops right now.",
+            peer.name
+        )));
+        return;
+    }
+
+    match share {
+        PendingShare::PreparingFiles { .. } => {}
+        PendingShare::Files { paths, .. } => {
+            s.pending_share = None;
+            send_files(s, paths);
+        }
+        PendingShare::Link { url, title } => {
+            let queued = send_command(Command::SendQuick {
+                peer_addr: peer.addr,
+                peer_name: peer.name.clone(),
+                payload: QuickPayload::Link { url, title },
+            });
+            if queued {
+                s.pending_share = None;
+                s.notice = Some(Notice::info(format!("Sending link to {}…", peer.name)));
+            } else {
+                s.notice = Some(Notice::error(
+                    "The live Taildrop service is not running in this view.",
+                ));
+            }
+        }
+        PendingShare::Text { text } => {
+            let queued = send_command(Command::SendQuick {
+                peer_addr: peer.addr,
+                peer_name: peer.name.clone(),
+                payload: QuickPayload::Text(text),
+            });
+            if queued {
+                s.pending_share = None;
+                s.notice = Some(Notice::info(format!("Sending message to {}…", peer.name)));
+            } else {
+                s.notice = Some(Notice::error(
+                    "The live Taildrop service is not running in this view.",
+                ));
+            }
+        }
     }
 }
 
@@ -428,6 +567,7 @@ pub(crate) fn demo_scene(s: &mut State) {
     s.drop_hover = false;
     s.notice = None;
     s.add_peer_open = false;
+    s.pending_share = None;
 
     s.peers = vec![
         demo_peer(
