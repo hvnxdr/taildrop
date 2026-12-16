@@ -21,6 +21,7 @@ pub(crate) const DEFAULT_PORT: u16 = taildrop_core::DEFAULT_PORT;
 /// Messages between the Rune UI thread and the Tokio node thread.
 #[derive(Clone, Debug)]
 pub(crate) enum Command {
+    SyncUi,
     RefreshPeers,
     AddPeer(String),
     SendFiles {

@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use rune::AppHandle;
@@ -20,8 +20,71 @@ use crate::state::{self, Command, Notice, QuickPayload, State};
 const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Start the dedicated Tokio thread. It talks to the Rune UI thread only through `AppHandle::update`.
-pub(crate) fn spawn(app: AppHandle<State>, cmd_rx: UnboundedReceiver<Command>) {
+/// Thread-safe handle to whichever Rune UI window/activity is currently attached.
+///
+/// On Android, `TaildropForegroundService` keeps the process alive when `TaildropActivity`
+/// is destroyed and later recreated. Swapping the `AppHandle` lets the single process-wide
+/// `TaildropNode` keep port 7331 bound and immediately re-sync state to the new Activity.
+#[derive(Clone)]
+struct UiSlot(Arc<RwLock<AppHandle<State>>>);
+
+impl UiSlot {
+    fn new(app: AppHandle<State>) -> Self {
+        Self(Arc::new(RwLock::new(app)))
+    }
+
+    fn replace(&self, app: AppHandle<State>) {
+        if let Ok(mut guard) = self.0.write() {
+            *guard = app;
+        }
+    }
+
+    fn update(&self, f: impl FnOnce(&mut State, &mut rune::Tx) + Send + 'static) {
+        if let Ok(guard) = self.0.read() {
+            guard.update(f);
+        }
+    }
+
+    fn open(&self) {
+        if let Ok(guard) = self.0.read() {
+            guard.open();
+        }
+    }
+}
+
+static WORKER_UI: OnceLock<UiSlot> = OnceLock::new();
+
+/// Start the process-wide Tokio worker on first call, or re-attach the UI handle on
+/// subsequent calls (for example when Android recreates `TaildropActivity`).
+pub(crate) fn start_or_attach(app: AppHandle<State>) {
+    if let Some(existing) = WORKER_UI.get() {
+        existing.replace(app);
+        let _ = state::send_command(Command::SyncUi);
+        return;
+    }
+
+    let ui = UiSlot::new(app);
+    if WORKER_UI.set(ui.clone()).is_err() {
+        if let Some(existing) = WORKER_UI.get() {
+            existing.replace(ui.0.read().unwrap().clone());
+            let _ = state::send_command(Command::SyncUi);
+        }
+        return;
+    }
+
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    state::attach_commands(cmd_tx);
+    spawn(ui, cmd_rx);
+}
+
+pub(crate) fn open_window() {
+    if let Some(ui) = WORKER_UI.get() {
+        ui.open();
+    }
+}
+
+/// Start the dedicated Tokio thread. It talks to the Rune UI thread only through `UiSlot::update`.
+fn spawn(app: UiSlot, cmd_rx: UnboundedReceiver<Command>) {
     let spawn_fail_app = app.clone();
     let spawned = std::thread::Builder::new()
         .name("taildrop-runtime".into())
@@ -50,7 +113,7 @@ pub(crate) fn spawn(app: AppHandle<State>, cmd_rx: UnboundedReceiver<Command>) {
     }
 }
 
-fn fail_startup(app: &AppHandle<State>, message: String) {
+fn fail_startup(app: &UiSlot, message: String) {
     app.update(move |s, tx| {
         tx.instant();
         s.listening = false;
@@ -59,7 +122,26 @@ fn fail_startup(app: &AppHandle<State>, message: String) {
     });
 }
 
-async fn run(app: AppHandle<State>, mut cmd_rx: UnboundedReceiver<Command>) {
+async fn sync_ui_state(node: &TaildropNode, app: &UiSlot) {
+    let device_name = node.identity.name.clone();
+    let listen_addr = node.listen_addr.to_string();
+    let tailscale_ip = node.tailscale_ip().await.map(|ip| ip.to_string());
+    let peers = node.peers().await;
+    let records = node.records().await;
+
+    app.update(move |s, tx| {
+        tx.instant();
+        s.device_name = device_name;
+        s.listen_addr = Some(listen_addr);
+        s.listening = true;
+        s.startup_error = None;
+        let refreshing = s.refreshing;
+        state::set_peers(s, peers, tailscale_ip, refreshing);
+        state::merge_records(s, records);
+    });
+}
+
+async fn run(app: UiSlot, mut cmd_rx: UnboundedReceiver<Command>) {
     let node = match TaildropNode::start(NodeConfig::default()).await {
         Ok(node) => node,
         Err(err) => {
@@ -70,22 +152,12 @@ async fn run(app: AppHandle<State>, mut cmd_rx: UnboundedReceiver<Command>) {
         }
     };
 
-    let device_name = node.identity.name.clone();
-    let listen_addr = node.listen_addr.to_string();
-    let tailscale_ip = node.tailscale_ip().await.map(|ip| ip.to_string());
-    let records = node.records().await;
-    tracing::info!(%listen_addr, %device_name, "taildrop-app node started");
-
-    let initial_app = app.clone();
-    initial_app.update(move |s, tx| {
-        tx.instant();
-        s.device_name = device_name;
-        s.listen_addr = Some(listen_addr);
-        s.tailscale_ip = tailscale_ip;
-        s.listening = true;
-        s.startup_error = None;
-        state::merge_records(s, records);
-    });
+    tracing::info!(
+        listen_addr = %node.listen_addr,
+        device_name = %node.identity.name,
+        "taildrop-app node started"
+    );
+    sync_ui_state(&node, &app).await;
 
     let mut events = node.subscribe();
     let port = node.listen_addr.port();
@@ -133,7 +205,7 @@ async fn run(app: AppHandle<State>, mut cmd_rx: UnboundedReceiver<Command>) {
     }
 }
 
-fn spawn_records_sync(node: &TaildropNode, app: &AppHandle<State>) {
+fn spawn_records_sync(node: &TaildropNode, app: &UiSlot) {
     let node = node.clone();
     let app = app.clone();
     tokio::spawn(async move {
@@ -147,7 +219,7 @@ fn spawn_records_sync(node: &TaildropNode, app: &AppHandle<State>) {
 
 fn start_refresh(
     node: &TaildropNode,
-    app: &AppHandle<State>,
+    app: &UiSlot,
     port: u16,
     in_flight: &Arc<AtomicBool>,
 ) {
@@ -163,7 +235,7 @@ fn start_refresh(
     });
 }
 
-async fn refresh_now(node: &TaildropNode, app: &AppHandle<State>, port: u16) {
+async fn refresh_now(node: &TaildropNode, app: &UiSlot, port: u16) {
     let result = node.refresh_peers(port).await;
     let tailscale_ip = node.tailscale_ip().await.map(|ip| ip.to_string());
     let records = node.records().await;
@@ -195,12 +267,21 @@ async fn refresh_now(node: &TaildropNode, app: &AppHandle<State>, port: u16) {
 
 fn handle_command(
     node: &TaildropNode,
-    app: &AppHandle<State>,
+    app: &UiSlot,
     command: Command,
     port: u16,
     refresh_in_flight: &Arc<AtomicBool>,
 ) {
     match command {
+        Command::SyncUi => {
+            let node = node.clone();
+            let app = app.clone();
+            let refresh_in_flight = Arc::clone(refresh_in_flight);
+            tokio::spawn(async move {
+                sync_ui_state(&node, &app).await;
+                start_refresh(&node, &app, port, &refresh_in_flight);
+            });
+        }
         Command::RefreshPeers => start_refresh(node, app, port, refresh_in_flight),
         Command::AddPeer(target) => {
             let node = node.clone();
@@ -330,7 +411,7 @@ fn send_outcome(peer_name: &str, what: &str, result: anyhow::Result<OfferRespons
     }
 }
 
-fn handle_event(app: &AppHandle<State>, event: DropEvent, sender_names: &mut HashMap<Uuid, String>) {
+fn handle_event(app: &UiSlot, event: DropEvent, sender_names: &mut HashMap<Uuid, String>) {
     match &event {
         DropEvent::OfferReceived(offer) => {
             sender_names.insert(offer.offer_id, offer.sender_name.clone());

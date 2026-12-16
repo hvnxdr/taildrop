@@ -61,13 +61,10 @@ pub fn run_desktop() {
     #[cfg(not(target_os = "android"))]
     let mut _tray = None;
     if !headless {
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        state::attach_commands(cmd_tx);
-        worker::spawn(handle.clone(), cmd_rx);
+        worker::start_or_attach(handle.clone());
 
-        let click_handle = handle.clone();
         rune_notify::on_click(move |_click: rune_notify::Click| {
-            click_handle.open();
+            worker::open_window();
         });
         #[cfg(not(target_os = "android"))]
         {
@@ -92,13 +89,10 @@ pub fn start_android() {
     let app = App::new(spec).on_open_files(on_open_files);
     let handle = app.handle();
 
-    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-    state::attach_commands(cmd_tx);
-    worker::spawn(handle.clone(), cmd_rx);
+    worker::start_or_attach(handle);
 
-    let click_handle = handle.clone();
     rune_notify::on_click(move |_click: rune_notify::Click| {
-        click_handle.open();
+        worker::open_window();
     });
 
     app.run();
