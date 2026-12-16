@@ -4,8 +4,8 @@
 //! control is neutral monochrome (zinc/graphite in dark mode, white/zinc in light mode).
 
 use rune::{
-    Align, Color, Cursor, Cx, El, FileDialogOptions, LineCap, LocalTime, ScrollSpec, Shape,
-    TextStyle, Tx, canvas, col, el, row, text, text_input,
+    Align, BackGestureEvent, Color, Cursor, Cx, El, FileDialogOptions, LineCap, LocalTime,
+    ScrollSpec, Shape, TextStyle, Tx, canvas, col, el, row, text, text_input,
 };
 use taildrop_core::protocol::format_bytes;
 use taildrop_core::{DropDirection, DropRecord, DropStatus, OfferPayload, PeerStatus};
@@ -1165,6 +1165,15 @@ fn desktop_settings_drawer(s: &State, n: Palette) -> El {
         .key("desktop-settings-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(n.backdrop)
+        .on_escape(|s: &mut State, _tx: &mut Tx| {
+            s.settings_open = false;
+        })
+        .on_back_gesture(|s: &mut State, ev: BackGestureEvent, _tx: &mut Tx| {
+            if matches!(ev, BackGestureEvent::Committed) {
+                s.settings_open = false;
+            }
+            true
+        })
         .child(
             el()
                 .key("desktop-settings-scrim")
@@ -1224,6 +1233,15 @@ fn mobile_settings_view(
         .key("mobile-settings-page")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(n.bg)
+        .on_escape(|s: &mut State, _tx: &mut Tx| {
+            s.settings_open = false;
+        })
+        .on_back_gesture(|s: &mut State, ev: BackGestureEvent, _tx: &mut Tx| {
+            if matches!(ev, BackGestureEvent::Committed) {
+                s.settings_open = false;
+            }
+            true
+        })
         .child(
             col()
                 .w_full()
@@ -1535,6 +1553,15 @@ fn add_peer_bar(
         .items_center()
         .fill(n.bg_subtle)
         .border_sides([0.0, 0.0, 1.0, 0.0], n.line)
+        .on_escape(|s: &mut State, _tx: &mut Tx| {
+            s.add_peer_open = false;
+        })
+        .on_back_gesture(|s: &mut State, ev: BackGestureEvent, _tx: &mut Tx| {
+            if matches!(ev, BackGestureEvent::Committed) {
+                s.add_peer_open = false;
+            }
+            true
+        })
         .child(
             row()
                 .grow(1.0)
