@@ -47,14 +47,12 @@ class TaildropActivity : RuneActivity() {
         }
 
         startForegroundService(Intent(this, TaildropForegroundService::class.java))
-        startUpdateSignalObserver(configDir)
-        TaildropUpdater.checkForUpdates(this)
+        startInstallSignalObserver(configDir)
     }
 
     override fun onResume() {
         super.onResume()
         TaildropUpdater.resumePendingInstall(this)
-        TaildropUpdater.checkForUpdates(this)
     }
 
     override fun onDestroy() {
@@ -63,22 +61,13 @@ class TaildropActivity : RuneActivity() {
         super.onDestroy()
     }
 
-    private fun startUpdateSignalObserver(configDir: File) {
+    private fun startInstallSignalObserver(configDir: File) {
         updateSignalObserver?.stopWatching()
         val mask = FileObserver.CLOSE_WRITE or FileObserver.CREATE or FileObserver.MOVED_TO
         val handleSignal = { path: String? ->
-            if (path == UPDATE_SIGNAL_FILE) {
-                val action = try {
-                    File(configDir, UPDATE_SIGNAL_FILE).readText().trim()
-                } catch (_: Throwable) {
-                    ""
-                }
-                TaildropUpdater.checkForUpdates(
-                    this@TaildropActivity,
-                    force = true,
-                    notifyIfUpToDate = true,
-                    autoDownload = action.startsWith("install"),
-                )
+            if (path == INSTALL_SIGNAL_FILE) {
+                val apkFile = File(configDir, TaildropUpdater.UPDATE_APK_NAME)
+                TaildropUpdater.installDownloadedApk(this@TaildropActivity, apkFile)
             }
         }
         val observer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -126,7 +115,7 @@ class TaildropActivity : RuneActivity() {
         private const val ENV_DEVICE_NAME = "TAILDROP_DEVICE_NAME"
         private const val ENV_LOCAL_IP = "TAILDROP_LOCAL_IP"
         private const val ENV_APP_VERSION = "TAILDROP_APP_VERSION"
-        private const val UPDATE_SIGNAL_FILE = ".check-update"
+        private const val INSTALL_SIGNAL_FILE = ".install-apk"
         private const val REQUEST_CODE_POST_NOTIFICATIONS = 1002
     }
 }

@@ -875,13 +875,15 @@ fn composer(s: &State, n: Palette) -> El {
                     32.0,
                     5.0,
                     |_s: &mut State, tx: &mut Tx| {
-                        tx.open_files(
+                        tx.pick_files(
                             FileDialogOptions {
                                 title: "Choose files to send".into(),
                                 ..Default::default()
                             },
                             |s: &mut State, result, _tx: &mut Tx| match result {
-                                Ok(Some(paths)) if !paths.is_empty() => state::send_files(s, paths),
+                                Ok(Some(files)) if !files.is_empty() => {
+                                    state::send_file_handles(s, files);
+                                }
                                 Ok(Some(_)) | Ok(None) => {}
                                 Err(err) => {
                                     s.notice = Some(Notice::error(format!(
@@ -1387,6 +1389,15 @@ fn settings_kv_row(key: &str, value: String, mono: bool, top_border: bool, n: Pa
         .child(text(value).font(style).color(n.ink).max_lines(1))
 }
 
+fn progress_bar(ratio: f32, n: Palette) -> El {
+    row()
+        .w_full()
+        .h(4.0)
+        .radius(2.0)
+        .fill(n.track)
+        .child(row().w_frac(ratio).h(4.0).radius(2.0).fill(n.fill))
+}
+
 fn settings_update_card(s: &State, n: Palette) -> El {
     let card = col()
         .w_full()
@@ -1396,6 +1407,55 @@ fn settings_update_card(s: &State, n: Palette) -> El {
         .px(12.0)
         .py(12.0)
         .gap(10.0);
+
+    if let Some(dl) = &s.update_download {
+        let ratio = if dl.total > 0 {
+            (dl.downloaded as f32 / dl.total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let pct = (ratio * 100.0).round() as u32;
+        let size_meta = if dl.total > 0 {
+            format!("{} / {}", format_bytes(dl.downloaded), format_bytes(dl.total))
+        } else {
+            format_bytes(dl.downloaded)
+        };
+        return card
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(
+                        text(format!("Downloading v{}…", dl.version))
+                            .font(TextStyle::new(12.5, 600.0))
+                            .color(n.ink),
+                    )
+                    .child(
+                        text(format!("{pct}%"))
+                            .font(TextStyle::new(11.0, 500.0).mono())
+                            .color(n.ink_2),
+                    ),
+            )
+            .child(progress_bar(ratio, n))
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(size_meta)
+                            .font(TextStyle::new(11.0, 450.0).mono())
+                            .color(n.ink_3),
+                    )
+                    .child(
+                        text(crate::updater::platform_target_label())
+                            .font(TextStyle::new(11.0, 450.0).mono())
+                            .color(n.ink_3),
+                    ),
+            );
+    }
 
     if let Some(upd) = &s.available_update {
         let mut meta = format!("v{} → v{}", s.app_version, upd.version);
@@ -1462,7 +1522,7 @@ fn settings_update_card(s: &State, n: Palette) -> El {
                 .fill(n.solid_bg)
                 .hover_fill(n.solid_hover)
                 .press_fill(n.solid_press)
-                .on_press(|s: &mut State, tx: &mut Tx| state::trigger_update_now(s, tx))
+                .on_press(|s: &mut State, _tx: &mut Tx| state::trigger_update_now(s))
                 .child(download_icon(n.solid_ink, 14.0))
                 .child(
                     text(format!("Download & install v{next_ver}"))
@@ -1471,6 +1531,11 @@ fn settings_update_card(s: &State, n: Palette) -> El {
                 ),
         )
     } else {
+        let btn_label = if s.checking_updates {
+            "Checking…"
+        } else {
+            "Check"
+        };
         card.child(
             row()
                 .w_full()
@@ -1514,8 +1579,12 @@ fn settings_update_card(s: &State, n: Palette) -> El {
                         .border(1.0, n.line_strong)
                         .hover_fill(n.bg_hover)
                         .press_fill(n.bg_selected)
-                        .on_press(|s: &mut State, tx: &mut Tx| state::trigger_update_now(s, tx))
-                        .child(text("Check").font(TextStyle::new(12.0, 500.0)).color(n.ink)),
+                        .on_press(|s: &mut State, _tx: &mut Tx| state::trigger_update_now(s))
+                        .child(
+                            text(btn_label)
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(if s.checking_updates { n.ink_3 } else { n.ink }),
+                        ),
                 ),
         )
     }
@@ -1745,13 +1814,15 @@ fn mobile_composer(s: &State, n: Palette, left: f32, right: f32, bottom_pad: f32
                             34.0,
                             6.0,
                             |_s: &mut State, tx: &mut Tx| {
-                                tx.open_files(
+                                tx.pick_files(
                                     FileDialogOptions {
                                         title: "Choose files to send".into(),
                                         ..Default::default()
                                     },
                                     |s: &mut State, result, _tx: &mut Tx| match result {
-                                        Ok(Some(paths)) if !paths.is_empty() => state::send_files(s, paths),
+                                        Ok(Some(files)) if !files.is_empty() => {
+                                            state::send_file_handles(s, files);
+                                        }
                                         Ok(Some(_)) | Ok(None) => {}
                                         Err(err) => {
                                             s.notice = Some(Notice::error(format!(

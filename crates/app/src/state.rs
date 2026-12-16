@@ -33,6 +33,11 @@ pub(crate) enum Command {
         peer_name: String,
         paths: Vec<PathBuf>,
     },
+    SendFileHandles {
+        peer_addr: SocketAddr,
+        peer_name: String,
+        files: Vec<FileHandle>,
+    },
     SendQuick {
         peer_addr: SocketAddr,
         peer_name: String,
@@ -40,6 +45,10 @@ pub(crate) enum Command {
     },
     AcceptOffer(Uuid),
     DeclineOffer(Uuid),
+    CheckUpdates {
+        manual: bool,
+    },
+    InstallUpdate(AvailableUpdate),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,14 +124,24 @@ impl Notice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AvailableUpdate {
     pub(crate) version: String,
+    pub(crate) download_url: String,
     pub(crate) size_bytes: Option<u64>,
     pub(crate) notes: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UpdateDownload {
+    pub(crate) version: String,
+    pub(crate) downloaded: u64,
+    pub(crate) total: u64,
 }
 
 pub(crate) struct State {
     pub(crate) device_name: String,
     pub(crate) app_version: String,
     pub(crate) available_update: Option<AvailableUpdate>,
+    pub(crate) checking_updates: bool,
+    pub(crate) update_download: Option<UpdateDownload>,
     pub(crate) listen_addr: Option<String>,
     pub(crate) tailscale_ip: Option<String>,
     pub(crate) listening: bool,
@@ -145,55 +164,21 @@ pub(crate) fn current_app_version() -> String {
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
-}
-
-pub(crate) fn read_available_update(installed: &str) -> Option<AvailableUpdate> {
-    let dir = PathBuf::from(std::env::var_os("TAILDROP_CONFIG_DIR")?);
-    let installed_clean = installed.trim().trim_start_matches(['v', 'V']);
-
-    let info_path = dir.join(".update-info.json");
-    if let Ok(raw) = std::fs::read_to_string(&info_path)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-        && let Some(ver_raw) = val.get("version").and_then(|v| v.as_str())
-    {
-        let ver = ver_raw.trim().trim_start_matches(['v', 'V']);
-        if !ver.is_empty() && ver != installed_clean {
-            let size_bytes = val.get("size_bytes").and_then(|v| v.as_u64()).filter(|&n| n > 0);
-            let notes = val
-                .get("notes")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            return Some(AvailableUpdate {
-                version: ver.to_string(),
-                size_bytes,
-                notes,
-            });
-        }
-        return None;
-    }
-
-    let legacy_path = dir.join(".update-available");
-    let raw = std::fs::read_to_string(legacy_path).ok()?;
-    let ver = raw.trim().trim_start_matches(['v', 'V']);
-    if ver.is_empty() || ver == installed_clean {
-        return None;
-    }
-    Some(AvailableUpdate {
-        version: ver.to_string(),
-        size_bytes: None,
-        notes: None,
-    })
+        .unwrap_or_else(|| {
+            option_env!("TAILDROP_VERSION")
+                .unwrap_or(env!("CARGO_PKG_VERSION"))
+                .to_string()
+        })
 }
 
 pub(crate) fn init() -> State {
     let app_version = current_app_version();
-    let available_update = read_available_update(&app_version);
     State {
         device_name: default_device_name(),
         app_version,
-        available_update,
+        available_update: None,
+        checking_updates: false,
+        update_download: None,
         listen_addr: None,
         tailscale_ip: None,
         listening: false,
@@ -356,7 +341,6 @@ pub(crate) fn apply_drop_event(s: &mut State, event: &DropEvent) {
 }
 
 pub(crate) fn request_refresh(s: &mut State) {
-    s.available_update = read_available_update(&s.app_version);
     if send_command(Command::RefreshPeers) {
         s.refreshing = true;
         s.notice = None;
@@ -368,7 +352,6 @@ pub(crate) fn request_refresh(s: &mut State) {
 pub(crate) fn open_settings(s: &mut State) {
     s.settings_open = true;
     s.add_peer_open = false;
-    s.available_update = read_available_update(&s.app_version);
 }
 
 pub(crate) fn toggle_settings(s: &mut State) {
@@ -379,34 +362,56 @@ pub(crate) fn toggle_settings(s: &mut State) {
     }
 }
 
-pub(crate) fn trigger_update_now(s: &mut State, tx: &mut rune::Tx) {
-    if let Some(dir) = std::env::var_os("TAILDROP_CONFIG_DIR") {
-        let signal = PathBuf::from(dir).join(".check-update");
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let action = if s.available_update.is_some() {
-            "install"
-        } else {
-            "check"
-        };
-        match std::fs::write(&signal, format!("{action}:{stamp}")) {
-            Ok(()) => {
-                let msg = if s.available_update.is_some() {
-                    "Starting update download…"
-                } else {
-                    "Checking for updates…"
-                };
-                s.notice = Some(Notice::info(msg));
-            }
-            Err(err) => {
-                s.notice = Some(Notice::error(format!("Couldn't trigger update check: {err}")));
-            }
+pub(crate) fn trigger_update_now(s: &mut State) {
+    if s.update_download.is_some() || s.checking_updates {
+        return;
+    }
+    if let Some(update) = s.available_update.clone() {
+        if send_command(Command::InstallUpdate(update.clone())) {
+            s.update_download = Some(UpdateDownload {
+                version: update.version,
+                downloaded: 0,
+                total: update.size_bytes.unwrap_or(0),
+            });
+            s.notice = None;
         }
+    } else if send_command(Command::CheckUpdates { manual: true }) {
+        s.checking_updates = true;
+        s.notice = None;
+    }
+}
+
+pub(crate) fn send_file_handles(s: &mut State, files: Vec<FileHandle>) {
+    if files.is_empty() {
+        return;
+    }
+    let Some(peer) = s.selected_peer().cloned() else {
+        s.notice = Some(Notice::error("Select a nearby peer first."));
+        return;
+    };
+    if !peer.app_ready {
+        s.notice = Some(Notice::error(format!(
+            "Taildrop isn't running on {} yet.",
+            peer.name
+        )));
+        return;
+    }
+    let count = files.len();
+    let label = if count == 1 {
+        "1 file".to_string()
     } else {
-        let _ = tx.open_url("https://github.com/hvnxdr/taildrop/releases/latest");
-        s.notice = Some(Notice::info("Opened GitHub Releases."));
+        format!("{count} files")
+    };
+    if send_command(Command::SendFileHandles {
+        peer_addr: peer.addr,
+        peer_name: peer.name.clone(),
+        files,
+    }) {
+        s.notice = Some(Notice::info(format!("Sending {label} to {}…", peer.name)));
+    } else {
+        s.notice = Some(Notice::error(
+            "The live Taildrop service is not running in this view.",
+        ));
     }
 }
 

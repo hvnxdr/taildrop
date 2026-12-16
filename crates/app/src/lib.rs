@@ -6,6 +6,7 @@ mod state;
 #[cfg(not(target_os = "android"))]
 mod tray;
 mod ui;
+mod updater;
 mod worker;
 
 use rune::{App, AppSpec};

@@ -135,7 +135,6 @@ async fn sync_ui_state(node: &TaildropNode, app: &UiSlot) {
         s.listen_addr = Some(listen_addr);
         s.listening = true;
         s.startup_error = None;
-        s.available_update = state::read_available_update(&s.app_version);
         let refreshing = s.refreshing;
         state::set_peers(s, peers, tailscale_ip, refreshing);
         state::merge_records(s, records);
@@ -164,6 +163,7 @@ async fn run(app: UiSlot, mut cmd_rx: UnboundedReceiver<Command>) {
     let port = node.listen_addr.port();
     let refresh_in_flight = Arc::new(AtomicBool::new(false));
     start_refresh(&node, &app, port, &refresh_in_flight);
+    spawn_update_check(&app, false);
 
     let mut ticker = tokio::time::interval(REFRESH_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -246,7 +246,6 @@ async fn refresh_now(node: &TaildropNode, app: &UiSlot, port: u16) {
             let app = app.clone();
             app.update(move |s, tx| {
                 tx.instant();
-                s.available_update = state::read_available_update(&s.app_version);
                 state::set_peers(s, peers, tailscale_ip, false);
                 state::merge_records(s, records);
             });
@@ -390,6 +389,54 @@ fn handle_command(
                 });
             });
         }
+        Command::SendFileHandles {
+            peer_addr,
+            peer_name,
+            files,
+        } => {
+            let node = node.clone();
+            let app = app.clone();
+            tokio::spawn(async move {
+                let staged = tokio::task::spawn_blocking(move || {
+                    stage_shared_files(Uuid::new_v4(), &files)
+                })
+                .await;
+                let paths = match staged {
+                    Ok(Ok((paths, _summary))) if !paths.is_empty() => paths,
+                    Ok(Ok(_)) => return,
+                    Ok(Err(err)) => {
+                        let message = format!("Couldn't read selected files: {err}");
+                        app.update(move |s, tx| {
+                            tx.instant();
+                            s.notice = Some(Notice::error(message));
+                        });
+                        return;
+                    }
+                    Err(err) => {
+                        let message = format!("Couldn't stage selected files: {err}");
+                        app.update(move |s, tx| {
+                            tx.instant();
+                            s.notice = Some(Notice::error(message));
+                        });
+                        return;
+                    }
+                };
+                let count = paths.len();
+                let what = if count == 1 {
+                    "1 file".to_string()
+                } else {
+                    format!("{count} files")
+                };
+                let result = node.send_files(peer_addr, peer_name.clone(), paths).await;
+                let records = node.records().await;
+                let notice = send_outcome(&peer_name, &what, result);
+                app.update(move |s, tx| {
+                    tx.instant();
+                    state::merge_records(s, records);
+                    s.notice = Some(notice);
+                });
+            });
+        }
         Command::SendQuick {
             peer_addr,
             peer_name,
@@ -443,7 +490,88 @@ fn handle_command(
                 }
             });
         }
+        Command::CheckUpdates { manual } => {
+            spawn_update_check(app, manual);
+        }
+        Command::InstallUpdate(update) => {
+            let app = app.clone();
+            let current_version = state::current_app_version();
+            tokio::spawn(async move {
+                let progress_app = app.clone();
+                let version = update.version.clone();
+                let result = crate::updater::download_and_install(
+                    &current_version,
+                    &update,
+                    move |downloaded, total| {
+                        let version = version.clone();
+                        progress_app.update(move |s, tx| {
+                            tx.instant();
+                            s.update_download = Some(state::UpdateDownload {
+                                version,
+                                downloaded,
+                                total,
+                            });
+                        });
+                    },
+                )
+                .await;
+
+                match result {
+                    Ok(msg) => {
+                        app.update(move |s, tx| {
+                            tx.instant();
+                            s.update_download = None;
+                            s.notice = Some(Notice::info(msg));
+                        });
+                    }
+                    Err(err) => {
+                        let message = format!("Update failed: {err}");
+                        tracing::warn!("{message}");
+                        app.update(move |s, tx| {
+                            tx.instant();
+                            s.update_download = None;
+                            s.notice = Some(Notice::error(message));
+                        });
+                    }
+                }
+            });
+        }
     }
+}
+
+fn spawn_update_check(app: &UiSlot, manual: bool) {
+    let app = app.clone();
+    let current_version = state::current_app_version();
+    tokio::spawn(async move {
+        match crate::updater::check_latest_release(&current_version).await {
+            Ok(available) => {
+                app.update(move |s, tx| {
+                    tx.instant();
+                    s.checking_updates = false;
+                    let found = available.is_some();
+                    s.available_update = available;
+                    if manual && !found {
+                        s.notice = Some(Notice::info(format!(
+                            "Taildrop v{} is up to date.",
+                            s.app_version
+                        )));
+                    }
+                });
+            }
+            Err(err) => {
+                tracing::debug!("update check failed: {err}");
+                app.update(move |s, tx| {
+                    tx.instant();
+                    s.checking_updates = false;
+                    if manual {
+                        s.notice = Some(Notice::error(format!(
+                            "Couldn't check for updates: {err}"
+                        )));
+                    }
+                });
+            }
+        }
+    });
 }
 
 fn send_outcome(peer_name: &str, what: &str, result: anyhow::Result<OfferResponse>) -> Notice {

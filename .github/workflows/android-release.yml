@@ -1,4 +1,4 @@
-name: Android Release
+name: Release (Android + Linux)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.1.1)"
+        description: "Release tag to publish (e.g. v0.1.6)"
         required: true
         type: string
 
@@ -17,6 +17,8 @@ permissions:
 jobs:
   build-android:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -47,6 +49,8 @@ jobs:
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          key: android
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -95,10 +99,75 @@ jobs:
             --version-name "${{ steps.version.outputs.version_name }}" \
             --version-code "${{ steps.version.outputs.version_code }}"
 
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: taildrop-android
+          path: target/android/taildrop-arm64-v8a.apk
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION_NAME="${TAG#v}"
+          VERSION_NAME="${VERSION_NAME#V}"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libdbus-1-dev pkg-config
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x86_64
+
+      - name: Build Linux release binaries (x86_64)
+        shell: bash
+        env:
+          TAILDROP_VERSION: ${{ steps.version.outputs.version_name }}
+        run: |
+          cargo build --release -p taildrop-app -p taildrop-cli
+          mkdir -p target/release-dist
+          cp target/release/taildrop-app target/release/taildrop target/release-dist/
+          strip target/release-dist/taildrop-app target/release-dist/taildrop || true
+          tar -C target/release-dist -czf target/taildrop-linux-x86_64.tar.gz taildrop-app taildrop
+
+      - name: Upload Linux tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: taildrop-linux
+          path: target/taildrop-linux-x86_64.tar.gz
+
+  publish-release:
+    needs: [build-android, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.version.outputs.tag }}
-          name: Taildrop ${{ steps.version.outputs.tag }}
+          tag_name: ${{ needs.build-android.outputs.tag }}
+          name: Taildrop ${{ needs.build-android.outputs.tag }}
           generate_release_notes: true
-          files: target/android/taildrop-arm64-v8a.apk
+          files: |
+            release-assets/taildrop-arm64-v8a.apk
+            release-assets/taildrop-linux-x86_64.tar.gz
