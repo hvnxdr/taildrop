@@ -3445,6 +3445,7 @@ dependencies = [
  "anyhow",
  "rune",
  "rune-notify",
+ "serde_json",
  "taildrop-core",
  "tokio",
  "tracing",

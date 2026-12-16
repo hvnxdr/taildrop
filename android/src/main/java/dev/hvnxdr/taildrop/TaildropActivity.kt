@@ -66,30 +66,29 @@ class TaildropActivity : RuneActivity() {
     private fun startUpdateSignalObserver(configDir: File) {
         updateSignalObserver?.stopWatching()
         val mask = FileObserver.CLOSE_WRITE or FileObserver.CREATE or FileObserver.MOVED_TO
+        val handleSignal = { path: String? ->
+            if (path == UPDATE_SIGNAL_FILE) {
+                val action = try {
+                    File(configDir, UPDATE_SIGNAL_FILE).readText().trim()
+                } catch (_: Throwable) {
+                    ""
+                }
+                TaildropUpdater.checkForUpdates(
+                    this@TaildropActivity,
+                    force = true,
+                    notifyIfUpToDate = true,
+                    autoDownload = action.startsWith("install"),
+                )
+            }
+        }
         val observer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             object : FileObserver(configDir, mask) {
-                override fun onEvent(event: Int, path: String?) {
-                    if (path == UPDATE_SIGNAL_FILE) {
-                        TaildropUpdater.checkForUpdates(
-                            this@TaildropActivity,
-                            force = true,
-                            notifyIfUpToDate = true,
-                        )
-                    }
-                }
+                override fun onEvent(event: Int, path: String?) = handleSignal(path)
             }
         } else {
             @Suppress("DEPRECATION")
             object : FileObserver(configDir.absolutePath, mask) {
-                override fun onEvent(event: Int, path: String?) {
-                    if (path == UPDATE_SIGNAL_FILE) {
-                        TaildropUpdater.checkForUpdates(
-                            this@TaildropActivity,
-                            force = true,
-                            notifyIfUpToDate = true,
-                        )
-                    }
-                }
+                override fun onEvent(event: Int, path: String?) = handleSignal(path)
             }
         }
         observer.startWatching()

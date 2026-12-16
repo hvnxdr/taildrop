@@ -40,6 +40,7 @@ object TaildropUpdater {
     private const val READ_TIMEOUT_MS = 20_000
     internal const val UPDATE_APK_NAME = "taildrop-update.apk"
     internal const val UPDATE_AVAILABLE_FILE = ".update-available"
+    internal const val UPDATE_INFO_FILE = ".update-info.json"
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val checking = AtomicBoolean(false)
@@ -52,6 +53,9 @@ object TaildropUpdater {
 
     @Volatile
     private var pendingApkFile: File? = null
+
+    @Volatile
+    private var latestRelease: ReleaseInfo? = null
 
     private data class ReleaseInfo(
         val tagName: String,
@@ -66,9 +70,24 @@ object TaildropUpdater {
         activity: Activity,
         force: Boolean = false,
         notifyIfUpToDate: Boolean = false,
+        autoDownload: Boolean = false,
     ) {
         val now = System.currentTimeMillis()
         if (!force && now - lastCheckMs < CHECK_COOLDOWN_MS) return
+
+        if (autoDownload) {
+            val cached = latestRelease
+            val currentVersion = installedVersionName(activity)
+            if (cached != null && compareVersions(cached.version, currentVersion) > 0) {
+                mainHandler.post {
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        downloadAndInstall(activity, cached)
+                    }
+                }
+                return
+            }
+        }
+
         if (!checking.compareAndSet(false, true)) return
 
         val activityRef = WeakReference(activity)
@@ -92,8 +111,8 @@ object TaildropUpdater {
                     return@Thread
                 }
                 lastCheckMs = System.currentTimeMillis()
-                if (!force && release.tagName == dismissedTagInSession) return@Thread
                 if (compareVersions(release.version, currentVersion) <= 0) {
+                    latestRelease = null
                     writeAvailableUpdate(activityRef.get(), null)
                     Log.d(TAG, "Up to date ($currentVersion >= ${release.version})")
                     if (notifyIfUpToDate) {
@@ -110,7 +129,20 @@ object TaildropUpdater {
                     return@Thread
                 }
 
-                writeAvailableUpdate(activityRef.get(), release.version)
+                latestRelease = release
+                writeAvailableUpdate(activityRef.get(), release)
+
+                if (autoDownload) {
+                    mainHandler.post {
+                        val act = activityRef.get()
+                        if (act != null && !act.isFinishing && !act.isDestroyed) {
+                            downloadAndInstall(act, release)
+                        }
+                    }
+                    return@Thread
+                }
+
+                if (!force && release.tagName == dismissedTagInSession) return@Thread
 
                 mainHandler.post {
                     val act = activityRef.get()
@@ -169,15 +201,24 @@ object TaildropUpdater {
         }
     }
 
-    private fun writeAvailableUpdate(activity: Activity?, version: String?) {
+    private fun writeAvailableUpdate(activity: Activity?, release: ReleaseInfo?) {
         val act = activity ?: return
         try {
-            val marker = File(File(act.filesDir, "config"), UPDATE_AVAILABLE_FILE)
-            if (version.isNullOrBlank()) {
-                marker.delete()
+            val configDir = File(act.filesDir, "config")
+            val legacyMarker = File(configDir, UPDATE_AVAILABLE_FILE)
+            val infoFile = File(configDir, UPDATE_INFO_FILE)
+            if (release == null) {
+                legacyMarker.delete()
+                infoFile.delete()
             } else {
-                marker.parentFile?.mkdirs()
-                marker.writeText(version)
+                configDir.mkdirs()
+                legacyMarker.writeText(release.version)
+                val obj = JSONObject().apply {
+                    put("version", release.version)
+                    put("size_bytes", release.sizeBytes)
+                    put("notes", release.notes.take(280))
+                }
+                infoFile.writeText(obj.toString())
             }
         } catch (_: Throwable) {
         }

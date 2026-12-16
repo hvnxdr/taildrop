@@ -39,6 +39,7 @@ struct Palette {
     dot_online: Color,
     dot_offline: Color,
     dot_error: Color,
+    backdrop: Color,
 }
 
 impl Palette {
@@ -65,6 +66,7 @@ impl Palette {
                 dot_online: c(0xfbbf24),
                 dot_offline: c(0x52525b),
                 dot_error: c(0xf87171),
+                backdrop: Color::srgba_u8(0, 0, 0, 145),
             }
         } else {
             Self {
@@ -87,6 +89,7 @@ impl Palette {
                 dot_online: c(0xd97706),
                 dot_offline: c(0xa1a1aa),
                 dot_error: c(0xdc2626),
+                backdrop: Color::srgba_u8(15, 15, 18, 82),
             }
         }
     }
@@ -95,13 +98,17 @@ impl Palette {
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let n = Palette::new(cx.system_dark());
     if cx.window_width() >= 560.0 {
-        row()
+        let mut root = row()
             .key("taildrop")
             .w_full()
             .h_full()
             .fill(n.bg)
             .child(sidebar(s, n))
-            .child(workspace(s, n))
+            .child(workspace(s, n));
+        if s.settings_open {
+            root = root.child(desktop_settings_drawer(s, n));
+        }
+        root
     } else {
         mobile_view(s, cx, n)
     }
@@ -369,10 +376,6 @@ fn workspace(s: &State, n: Palette) -> El {
         })
         .child(workspace_header(s, n))
         .children(
-            s.settings_open
-                .then(|| settings_panel(s, n, "desktop-settings", 20.0, 20.0, 28.0)),
-        )
-        .children(
             s.notice
                 .as_ref()
                 .map(|notice| notice_banner(notice, n, 20.0, 20.0)),
@@ -457,7 +460,17 @@ fn workspace_header(s: &State, n: Palette) -> El {
                         ),
                 ),
         )
-        .child(settings_toggle_button(s, n, "desktop-settings-toggle", 28.0, 6.0, 15.0))
+        .child(
+            row()
+                .gap(6.0)
+                .items_center()
+                .children(
+                    s.available_update
+                        .as_ref()
+                        .map(|upd| update_pill(&upd.version, s.settings_open, n, "desktop-update-pill", 26.0)),
+                )
+                .child(settings_toggle_button(s, n, "desktop-settings-toggle", 28.0, 6.0, 15.0)),
+        )
 }
 
 fn notice_banner(notice: &Notice, n: Palette, pad_left: f32, pad_right: f32) -> El {
@@ -958,16 +971,12 @@ fn mobile_view(s: &State, cx: &mut Cx<State>, n: Palette) -> El {
             .collect()
     };
 
-    col()
+    let mut root = col()
         .key("taildrop-mobile")
         .w_full()
         .h_full()
         .fill(n.bg)
         .child(mobile_top_bar(s, n, top, left, right))
-        .children(
-            s.settings_open
-                .then(|| settings_panel(s, n, "mobile-settings", 14.0 + left, 10.0 + right, 32.0)),
-        )
         .children(
             s.add_peer_open
                 .then(|| add_peer_bar(s, n, "mobile-add-peer", 12.0 + left, 12.0 + right, 36.0)),
@@ -993,7 +1002,12 @@ fn mobile_view(s: &State, cx: &mut Cx<State>, n: Palette) -> El {
                 .fill(n.bg)
                 .children(feed),
         )
-        .child(mobile_composer(s, n, left, right, bottom_pad))
+        .child(mobile_composer(s, n, left, right, bottom_pad));
+
+    if s.settings_open {
+        root = root.child(mobile_settings_view(s, n, top, left, right, bottom));
+    }
+    root
 }
 
 fn mobile_top_bar(s: &State, n: Palette, top: f32, left: f32, right: f32) -> El {
@@ -1051,6 +1065,11 @@ fn mobile_top_bar(s: &State, n: Palette, top: f32, left: f32, right: f32) -> El 
                     row()
                         .gap(2.0)
                         .items_center()
+                        .children(
+                            s.available_update.as_ref().map(|upd| {
+                                update_pill(&upd.version, s.settings_open, n, "mobile-update-pill", 28.0)
+                            }),
+                        )
                         .child(icon_button(
                             "mobile-add-peer-toggle",
                             "Add peer",
@@ -1083,6 +1102,43 @@ fn mobile_top_bar(s: &State, n: Palette, top: f32, left: f32, right: f32) -> El 
         )
 }
 
+fn update_pill(
+    version: &str,
+    active: bool,
+    n: Palette,
+    key: &str,
+    height: f32,
+) -> El {
+    let (fill, hover_fill, press_fill, border, fg) = if active {
+        (n.solid_bg, n.solid_hover, n.solid_press, n.solid_bg, n.solid_ink)
+    } else {
+        (n.bg_subtle, n.bg_hover, n.bg_selected, n.line_strong, n.ink)
+    };
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("Update available: v{version}"))
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(height)
+        .px(9.0)
+        .gap(5.0)
+        .items_center()
+        .radius(height / 2.0)
+        .fill(fill)
+        .border(1.0, border)
+        .hover_fill(hover_fill)
+        .press_fill(press_fill)
+        .on_press(|s: &mut State, _tx: &mut Tx| state::open_settings(s))
+        .child(download_icon(fg, 13.0))
+        .child(
+            text(format!("v{version}"))
+                .font(TextStyle::new(11.5, 550.0).mono())
+                .color(fg)
+                .max_lines(1),
+        )
+}
+
 fn settings_toggle_button(
     s: &State,
     n: Palette,
@@ -1091,26 +1147,11 @@ fn settings_toggle_button(
     corner: f32,
     icon_size: f32,
 ) -> El {
-    let has_update = s.available_update.is_some();
-    let label = if has_update {
-        "Settings (update available)"
-    } else {
-        "Settings"
-    };
-    let color = if s.settings_open || has_update {
-        n.ink
-    } else {
-        n.ink_2
-    };
-    let icon = if has_update {
-        download_icon(color, icon_size)
-    } else {
-        settings_icon(color, icon_size)
-    };
+    let color = if s.settings_open { n.ink } else { n.ink_2 };
     icon_button(
         key,
-        label,
-        icon,
+        "Settings",
+        settings_icon(color, icon_size),
         n,
         IconTone::Ghost,
         size,
@@ -1119,71 +1160,347 @@ fn settings_toggle_button(
     )
 }
 
-fn settings_panel(
-    s: &State,
-    n: Palette,
-    key: &str,
-    pad_left: f32,
-    pad_right: f32,
-    btn_height: f32,
-) -> El {
-    let version_line = match &s.available_update {
-        Some(next) => format!("v{} → v{} available", s.app_version, next),
-        None => format!("v{}", s.app_version),
-    };
+fn desktop_settings_drawer(s: &State, n: Palette) -> El {
     row()
-        .key(key)
-        .w_full()
-        .pl(pad_left)
-        .pr(pad_right)
-        .py(10.0)
-        .gap(10.0)
-        .items_center()
-        .justify_between()
-        .fill(n.bg_subtle)
-        .border_sides([0.0, 0.0, 1.0, 0.0], n.line)
+        .key("desktop-settings-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(n.backdrop)
+        .child(
+            el()
+                .key("desktop-settings-scrim")
+                .grow(1.0)
+                .h_full()
+                .on_press(|s: &mut State| {
+                    s.settings_open = false;
+                }),
+        )
         .child(
             col()
-                .gap(2.0)
-                .min_w(0.0)
-                .grow(1.0)
+                .key("desktop-settings-drawer")
+                .w(292.0)
+                .h_full()
+                .fill(n.bg)
+                .border_sides([0.0, 0.0, 0.0, 1.0], n.line_strong)
                 .child(
-                    text("Settings")
-                        .font(TextStyle::new(11.0, 600.0))
-                        .color(n.ink_3)
-                        .max_lines(1),
+                    row()
+                        .w_full()
+                        .h(HEADER_H)
+                        .pl(16.0)
+                        .pr(10.0)
+                        .items_center()
+                        .justify_between()
+                        .border_sides([0.0, 0.0, 1.0, 0.0], n.line)
+                        .child(
+                            text("Settings")
+                                .font(TextStyle::new(14.0, 600.0).tracking(-0.15))
+                                .color(n.ink),
+                        )
+                        .child(icon_button(
+                            "desktop-settings-close",
+                            "Close settings",
+                            close_icon(n.ink_2, 14.0),
+                            n,
+                            IconTone::Ghost,
+                            28.0,
+                            6.0,
+                            |s: &mut State, _tx: &mut Tx| {
+                                s.settings_open = false;
+                            },
+                        )),
                 )
+                .child(settings_body(s, n, 16.0, 16.0, 16.0)),
+        )
+}
+
+fn mobile_settings_view(
+    s: &State,
+    n: Palette,
+    top: f32,
+    left: f32,
+    right: f32,
+    bottom: f32,
+) -> El {
+    col()
+        .key("mobile-settings-page")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(n.bg)
+        .child(
+            col()
+                .w_full()
+                .pt(top)
+                .fill(n.bg)
+                .border_sides([0.0, 0.0, 1.0, 0.0], n.line)
                 .child(
-                    text(version_line)
-                        .font(TextStyle::new(12.5, 500.0).mono())
-                        .color(n.ink)
-                        .max_lines(1),
+                    row()
+                        .w_full()
+                        .h(HEADER_H)
+                        .pl(8.0 + left)
+                        .pr(12.0 + right)
+                        .gap(6.0)
+                        .items_center()
+                        .child(icon_button(
+                            "mobile-settings-back",
+                            "Back",
+                            back_icon(n.ink, 17.0),
+                            n,
+                            IconTone::Ghost,
+                            36.0,
+                            8.0,
+                            |s: &mut State, _tx: &mut Tx| {
+                                s.settings_open = false;
+                            },
+                        ))
+                        .child(
+                            text("Settings")
+                                .font(TextStyle::new(14.5, 600.0).tracking(-0.15))
+                                .color(n.ink),
+                        ),
+                ),
+        )
+        .child(settings_body(s, n, 16.0 + left, 16.0 + right, 16.0 + bottom))
+}
+
+fn settings_body(s: &State, n: Palette, pad_left: f32, pad_right: f32, pad_bottom: f32) -> El {
+    let dot_color = if s.listening {
+        n.dot_ready
+    } else if s.startup_error.is_some() {
+        n.dot_error
+    } else {
+        n.dot_offline
+    };
+    let tailscale_ip = s
+        .tailscale_ip
+        .clone()
+        .unwrap_or_else(|| "Not detected".to_string());
+    let listener_port = if s.listening {
+        s.listen_addr
+            .as_deref()
+            .and_then(|a| a.rsplit_once(':').map(|(_, p)| p.to_string()))
+            .unwrap_or_else(|| state::DEFAULT_PORT.to_string())
+    } else if s.startup_error.is_some() {
+        "Unavailable".to_string()
+    } else {
+        "Starting…".to_string()
+    };
+
+    col()
+        .key("settings-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .pl(pad_left)
+        .pr(pad_right)
+        .pt(16.0)
+        .pb(pad_bottom)
+        .gap(16.0)
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(settings_section_label("THIS DEVICE", n))
+                .child(
+                    col()
+                        .w_full()
+                        .radius(10.0)
+                        .fill(n.bg_subtle)
+                        .border(1.0, n.line)
+                        .child(settings_kv_row("Name", s.device_name.clone(), false, false, n))
+                        .child(settings_kv_row("Tailscale IP", tailscale_ip, true, true, n))
+                        .child(
+                            row()
+                                .w_full()
+                                .px(12.0)
+                                .py(11.0)
+                                .items_center()
+                                .justify_between()
+                                .border_sides([1.0, 0.0, 0.0, 0.0], n.line)
+                                .child(
+                                    text("Listener")
+                                        .font(TextStyle::new(12.5, 450.0))
+                                        .color(n.ink_2),
+                                )
+                                .child(
+                                    row()
+                                        .gap(6.0)
+                                        .items_center()
+                                        .child(dot(dot_color, 6.0))
+                                        .child(
+                                            text(listener_port)
+                                                .font(TextStyle::new(12.5, 500.0).mono())
+                                                .color(n.ink),
+                                        ),
+                                ),
+                        ),
                 ),
         )
         .child(
-            row()
+            col()
+                .w_full()
                 .gap(6.0)
-                .items_center()
-                .child(solid_button_h(
-                    format!("{key}-update-now"),
-                    "Update now",
-                    btn_height,
-                    n,
-                    |s: &mut State, tx: &mut Tx| state::trigger_update_now(s, tx),
-                ))
-                .child(icon_button(
-                    format!("{key}-close"),
-                    "Close settings",
-                    close_icon(n.ink_3, 14.0),
-                    n,
-                    IconTone::Ghost,
-                    btn_height,
-                    6.0,
-                    |s: &mut State, _tx: &mut Tx| {
-                        s.settings_open = false;
-                    },
-                )),
+                .child(settings_section_label("UPDATES", n))
+                .child(settings_update_card(s, n)),
         )
+}
+
+fn settings_section_label(label: &str, n: Palette) -> El {
+    text(label)
+        .font(TextStyle::new(10.5, 600.0).tracking(0.6))
+        .color(n.ink_3)
+        .pl(2.0)
+}
+
+fn settings_kv_row(key: &str, value: String, mono: bool, top_border: bool, n: Palette) -> El {
+    let mut style = TextStyle::new(12.5, 500.0);
+    if mono {
+        style = style.mono();
+    }
+    let mut r = row()
+        .w_full()
+        .px(12.0)
+        .py(11.0)
+        .gap(10.0)
+        .items_center()
+        .justify_between();
+    if top_border {
+        r = r.border_sides([1.0, 0.0, 0.0, 0.0], n.line);
+    }
+    r.child(text(key).font(TextStyle::new(12.5, 450.0)).color(n.ink_2))
+        .child(text(value).font(style).color(n.ink).max_lines(1))
+}
+
+fn settings_update_card(s: &State, n: Palette) -> El {
+    let card = col()
+        .w_full()
+        .radius(10.0)
+        .fill(n.bg_subtle)
+        .border(1.0, n.line)
+        .px(12.0)
+        .py(12.0)
+        .gap(10.0);
+
+    if let Some(upd) = &s.available_update {
+        let mut meta = format!("v{} → v{}", s.app_version, upd.version);
+        if let Some(bytes) = upd.size_bytes {
+            meta.push_str(&format!(" · {}", format_bytes(bytes)));
+        }
+        let next_ver = upd.version.clone();
+        card.child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    col()
+                        .gap(2.0)
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .child(
+                            text("Update available")
+                                .font(TextStyle::new(12.5, 600.0))
+                                .color(n.ink),
+                        )
+                        .child(
+                            text(meta)
+                                .font(TextStyle::new(11.0, 450.0).mono())
+                                .color(n.ink_3)
+                                .max_lines(1),
+                        ),
+                )
+                .child(
+                    row()
+                        .px(7.0)
+                        .py(3.0)
+                        .radius(999.0)
+                        .fill(n.bg_selected)
+                        .child(
+                            text("New")
+                                .font(TextStyle::new(11.0, 600.0))
+                                .color(n.ink),
+                        ),
+                ),
+        )
+        .children(upd.notes.as_ref().map(|notes| {
+            text(notes.clone())
+                .font(TextStyle::new(11.5, 450.0))
+                .color(n.ink_3)
+                .wrap()
+                .w_full()
+        }))
+        .child(
+            row()
+                .key("settings-download-install")
+                .role("button")
+                .label(format!("Download and install v{next_ver}"))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .h(36.0)
+                .px(14.0)
+                .gap(6.0)
+                .center()
+                .radius(8.0)
+                .fill(n.solid_bg)
+                .hover_fill(n.solid_hover)
+                .press_fill(n.solid_press)
+                .on_press(|s: &mut State, tx: &mut Tx| state::trigger_update_now(s, tx))
+                .child(download_icon(n.solid_ink, 14.0))
+                .child(
+                    text(format!("Download & install v{next_ver}"))
+                        .font(TextStyle::new(12.5, 600.0))
+                        .color(n.solid_ink),
+                ),
+        )
+    } else {
+        card.child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    col()
+                        .gap(2.0)
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .items_center()
+                                .child(check_icon(n.ink, 13.5))
+                                .child(
+                                    text("Up to date")
+                                        .font(TextStyle::new(12.5, 600.0))
+                                        .color(n.ink),
+                                ),
+                        )
+                        .child(
+                            text(format!("Taildrop v{}", s.app_version))
+                                .font(TextStyle::new(11.0, 450.0).mono())
+                                .color(n.ink_3),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("settings-check-updates")
+                        .role("button")
+                        .label("Check for updates")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .h(30.0)
+                        .px(11.0)
+                        .center()
+                        .radius(7.0)
+                        .fill(Color::TRANSPARENT)
+                        .border(1.0, n.line_strong)
+                        .hover_fill(n.bg_hover)
+                        .press_fill(n.bg_selected)
+                        .on_press(|s: &mut State, tx: &mut Tx| state::trigger_update_now(s, tx))
+                        .child(text("Check").font(TextStyle::new(12.0, 500.0)).color(n.ink)),
+                ),
+        )
+    }
 }
 
 fn local_status_text(s: &State) -> String {
@@ -1542,6 +1859,26 @@ fn download_icon(color: Color, size: f32) -> El {
     let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(
         "M8 2.5v7.5M5 7.25L8 10.25l3-3M2.75 11.75v1a1.25 1.25 0 0 0 1.25 1.25h8a1.25 1.25 0 0 0 1.25-1.25v-1",
         1.45,
+        LineCap::Round,
+        color,
+    );
+    icon_canvas(shape, size)
+}
+
+fn back_icon(color: Color, size: f32) -> El {
+    let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(
+        "M10 3.5L5.5 8 10 12.5",
+        1.5,
+        LineCap::Round,
+        color,
+    );
+    icon_canvas(shape, size)
+}
+
+fn check_icon(color: Color, size: f32) -> El {
+    let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(
+        "M3.5 8.5l3 3 6-6.5",
+        1.6,
         LineCap::Round,
         color,
     );

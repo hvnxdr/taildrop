@@ -112,10 +112,17 @@ impl Notice {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AvailableUpdate {
+    pub(crate) version: String,
+    pub(crate) size_bytes: Option<u64>,
+    pub(crate) notes: Option<String>,
+}
+
 pub(crate) struct State {
     pub(crate) device_name: String,
     pub(crate) app_version: String,
-    pub(crate) available_update: Option<String>,
+    pub(crate) available_update: Option<AvailableUpdate>,
     pub(crate) listen_addr: Option<String>,
     pub(crate) tailscale_ip: Option<String>,
     pub(crate) listening: bool,
@@ -141,15 +148,43 @@ pub(crate) fn current_app_version() -> String {
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
 }
 
-pub(crate) fn read_available_update(installed: &str) -> Option<String> {
-    let dir = std::env::var_os("TAILDROP_CONFIG_DIR")?;
-    let path = PathBuf::from(dir).join(".update-available");
-    let raw = std::fs::read_to_string(path).ok()?;
-    let ver = raw.trim().trim_start_matches(['v', 'V']);
-    if ver.is_empty() || ver == installed.trim_start_matches(['v', 'V']) {
+pub(crate) fn read_available_update(installed: &str) -> Option<AvailableUpdate> {
+    let dir = PathBuf::from(std::env::var_os("TAILDROP_CONFIG_DIR")?);
+    let installed_clean = installed.trim().trim_start_matches(['v', 'V']);
+
+    let info_path = dir.join(".update-info.json");
+    if let Ok(raw) = std::fs::read_to_string(&info_path)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(ver_raw) = val.get("version").and_then(|v| v.as_str())
+    {
+        let ver = ver_raw.trim().trim_start_matches(['v', 'V']);
+        if !ver.is_empty() && ver != installed_clean {
+            let size_bytes = val.get("size_bytes").and_then(|v| v.as_u64()).filter(|&n| n > 0);
+            let notes = val
+                .get("notes")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            return Some(AvailableUpdate {
+                version: ver.to_string(),
+                size_bytes,
+                notes,
+            });
+        }
         return None;
     }
-    Some(ver.to_string())
+
+    let legacy_path = dir.join(".update-available");
+    let raw = std::fs::read_to_string(legacy_path).ok()?;
+    let ver = raw.trim().trim_start_matches(['v', 'V']);
+    if ver.is_empty() || ver == installed_clean {
+        return None;
+    }
+    Some(AvailableUpdate {
+        version: ver.to_string(),
+        size_bytes: None,
+        notes: None,
+    })
 }
 
 pub(crate) fn init() -> State {
@@ -330,11 +365,17 @@ pub(crate) fn request_refresh(s: &mut State) {
     }
 }
 
+pub(crate) fn open_settings(s: &mut State) {
+    s.settings_open = true;
+    s.add_peer_open = false;
+    s.available_update = read_available_update(&s.app_version);
+}
+
 pub(crate) fn toggle_settings(s: &mut State) {
-    s.settings_open = !s.settings_open;
     if s.settings_open {
-        s.add_peer_open = false;
-        s.available_update = read_available_update(&s.app_version);
+        s.settings_open = false;
+    } else {
+        open_settings(s);
     }
 }
 
@@ -345,9 +386,19 @@ pub(crate) fn trigger_update_now(s: &mut State, tx: &mut rune::Tx) {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        match std::fs::write(&signal, stamp.to_string()) {
+        let action = if s.available_update.is_some() {
+            "install"
+        } else {
+            "check"
+        };
+        match std::fs::write(&signal, format!("{action}:{stamp}")) {
             Ok(()) => {
-                s.notice = Some(Notice::info("Checking for updates…"));
+                let msg = if s.available_update.is_some() {
+                    "Starting update download…"
+                } else {
+                    "Checking for updates…"
+                };
+                s.notice = Some(Notice::info(msg));
             }
             Err(err) => {
                 s.notice = Some(Notice::error(format!("Couldn't trigger update check: {err}")));
