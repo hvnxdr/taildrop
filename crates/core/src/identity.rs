@@ -217,7 +217,8 @@ pub fn default_download_dir() -> PathBuf {
 }
 
 pub fn default_device_name() -> String {
-    std::env::var("HOSTNAME")
+    std::env::var("TAILDROP_DEVICE_NAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .ok()
         .filter(|s| !s.trim().is_empty())

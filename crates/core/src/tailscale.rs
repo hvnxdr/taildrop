@@ -84,9 +84,42 @@ fn convert_node(raw: RawNode, is_self: bool) -> TailscalePeer {
     }
 }
 
+/// Check whether an IPv4 address is in Tailscale's CGNAT range (`100.64.0.0/10`).
+pub fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 100 && (b & 0xC0) == 64
+}
+
+/// Detect the local device's Tailscale IPv4 (`100.64.0.0/10`) without needing `tailscaled.sock`
+/// or the `tailscale` CLI (essential on Android where Tailscale runs as a sandboxed VPN app).
+pub fn detect_tailscale_ipv4() -> Option<Ipv4Addr> {
+    if let Ok(raw) = std::env::var("TAILDROP_LOCAL_IP")
+        && let Ok(ip) = raw.trim().parse::<Ipv4Addr>()
+        && is_tailscale_ipv4(ip)
+    {
+        return Some(ip);
+    }
+
+    // Connecting a UDP socket to Tailscale's Quad100 MagicDNS address does not send packets;
+    // the kernel selects the Tailscale TUN interface's 100.64.0.0/10 source IP.
+    let sock = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    sock.connect((Ipv4Addr::new(100, 100, 100, 100), 53)).ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if is_tailscale_ipv4(ip) => Some(ip),
+        _ => None,
+    }
+}
+
 /// Discover Tailscale status using LocalAPI Unix socket first, falling back to `tailscale status --json`.
 pub async fn discover_status() -> Result<TailscaleStatus> {
-    #[cfg(unix)]
+    #[cfg(target_os = "android")]
+    {
+        return Err(anyhow!(
+            "Tailscale LocalAPI is sandboxed on Android; add a desktop peer via + to discover tailnet peers"
+        ));
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
     {
         for sock in [
             "/run/tailscale/tailscaled.sock",
@@ -100,6 +133,7 @@ pub async fn discover_status() -> Result<TailscaleStatus> {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     query_cli_status().await
 }
 

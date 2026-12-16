@@ -25,7 +25,7 @@ use crate::protocol::{
 };
 use crate::saved_peers::{SavedPeer, SavedPeersStore};
 use crate::server::{OutgoingFile, ServerState, start_server};
-use crate::tailscale::{TailscaleStatus, discover_status};
+use crate::tailscale::{TailscaleStatus, detect_tailscale_ipv4, discover_status};
 
 #[derive(Clone, Debug)]
 pub struct NodeConfig {
@@ -288,6 +288,7 @@ impl TaildropNode {
             .await
             .as_ref()
             .and_then(|s| s.self_ipv4())
+            .or_else(detect_tailscale_ipv4)
     }
 
     pub fn sender_base_url(&self) -> String {
@@ -422,20 +423,25 @@ impl TaildropNode {
         let client = self.server_state.http_client.clone();
         let saved = self.saved_peers.read().await.list();
 
-        let discovered = match discover_status().await {
-            Ok(status) => {
-                let self_uid = status.self_user_id();
-                *self.server_state.tailscale_user_id.write().await = self_uid;
-                *self.tailscale_status.write().await = Some(status.clone());
-                Some(status)
-            }
-            Err(err) => {
-                *self.tailscale_status.write().await = None;
-                if saved.is_empty() {
-                    return Err(err);
+        let discovered = if cfg!(target_os = "android") {
+            *self.tailscale_status.write().await = None;
+            None
+        } else {
+            match discover_status().await {
+                Ok(status) => {
+                    let self_uid = status.self_user_id();
+                    *self.server_state.tailscale_user_id.write().await = self_uid;
+                    *self.tailscale_status.write().await = Some(status.clone());
+                    Some(status)
                 }
-                warn!("Tailscale status unavailable ({err}); falling back to saved manual peers");
-                None
+                Err(err) => {
+                    *self.tailscale_status.write().await = None;
+                    if saved.is_empty() && detect_tailscale_ipv4().is_none() {
+                        return Err(err);
+                    }
+                    warn!("Tailscale status unavailable ({err}); falling back to saved manual peers");
+                    None
+                }
             }
         };
 
