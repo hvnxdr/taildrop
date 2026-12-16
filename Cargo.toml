@@ -35,13 +35,15 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
-rune = { git = "https://github.com/anomalyco/rune", rev = "12e8dd098d5863b3b836fb5272210443cb6f9c77" }
-rune-notify = { git = "https://github.com/anomalyco/rune", rev = "12e8dd098d5863b3b836fb5272210443cb6f9c77" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "d51c45da827269bfa776d7a68d550a80645d1857" }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "d51c45da827269bfa776d7a68d550a80645d1857" }
 
 taildrop-core = { path = "crates/core" }
 
 # Cargo does not inherit [patch.crates-io] from git dependencies; keep these pinned to Rune's rev.
 [patch.crates-io]
-wgpu = { git = "https://github.com/anomalyco/rune", rev = "12e8dd098d5863b3b836fb5272210443cb6f9c77" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "12e8dd098d5863b3b836fb5272210443cb6f9c77" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "12e8dd098d5863b3b836fb5272210443cb6f9c77" }
+wgpu = { git = "https://github.com/anomalyco/rune", rev = "d51c45da827269bfa776d7a68d550a80645d1857" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "d51c45da827269bfa776d7a68d550a80645d1857" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "d51c45da827269bfa776d7a68d550a80645d1857" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "d51c45da827269bfa776d7a68d550a80645d1857" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "d51c45da827269bfa776d7a68d550a80645d1857" }
