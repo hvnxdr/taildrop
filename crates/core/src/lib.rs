@@ -1,5 +1,6 @@
 pub mod client;
 pub mod identity;
+pub mod known_peers;
 pub mod node;
 pub mod protocol;
 pub mod saved_peers;
@@ -10,6 +11,7 @@ pub const DEFAULT_PORT: u16 = 7331;
 pub const PROTOCOL_VERSION: &str = "1";
 
 pub use identity::{DeviceIdentity, TrustPolicy, TrustStore};
+pub use known_peers::KnownPeersStore;
 pub use node::{DropDirection, DropRecord, DropStatus, NodeConfig, TaildropNode};
 pub use protocol::{
     DeviceInfo, DropEvent, FileMeta, GossipPeer, OfferPayload, OfferRequest, OfferResponse,
