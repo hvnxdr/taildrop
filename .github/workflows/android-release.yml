@@ -106,7 +106,8 @@ jobs:
           path: target/android/taildrop-arm64-v8a.apk
 
   build-linux:
-    runs-on: ubuntu-latest
+    # Oldest supported GitHub runner, so the binaries need only glibc 2.35.
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -133,7 +134,7 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: linux-x86_64
+          key: linux-x86_64-ubuntu-22.04
 
       - name: Build Linux release binaries (x86_64)
         shell: bash
@@ -144,7 +145,8 @@ jobs:
           mkdir -p target/release-dist
           cp target/release/taildrop-app target/release/taildrop target/release-dist/
           strip target/release-dist/taildrop-app target/release-dist/taildrop || true
-          tar -C target/release-dist -czf target/taildrop-linux-x86_64.tar.gz taildrop-app taildrop
+          cp packaging/linux/taildrop.svg target/release-dist/
+          tar -C target/release-dist -czf target/taildrop-linux-x86_64.tar.gz taildrop-app taildrop taildrop.svg
 
       - name: Upload Linux tarball artifact
         uses: actions/upload-artifact@v4
@@ -156,11 +158,22 @@ jobs:
     needs: [build-android, build-linux]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Add installer and checksums
+        shell: bash
+        run: |
+          cp install.sh release-assets/install.sh
+          cd release-assets
+          sha256sum taildrop-arm64-v8a.apk taildrop-linux-x86_64.tar.gz install.sh > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -171,3 +184,5 @@ jobs:
           files: |
             release-assets/taildrop-arm64-v8a.apk
             release-assets/taildrop-linux-x86_64.tar.gz
+            release-assets/install.sh
+            release-assets/SHA256SUMS

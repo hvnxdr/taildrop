@@ -4,6 +4,25 @@ Pure P2P AirDrop / Quick Share over [Tailscale](https://tailscale.com) for Linux
 
 No central server, no accounts, no pairing passwords. Every device has a persistent Ed25519 identity, offers are signed end-to-end, and file transfers resume over HTTP Range requests. Built in Rust with the [`anomalyco/rune`](https://github.com/anomalyco/rune) native UI toolkit.
 
+## Install
+
+**Linux (x86_64, glibc 2.35+):**
+
+```sh
+curl -fsSL https://github.com/hvnxdr/taildrop/releases/latest/download/install.sh | sh
+```
+
+This installs `taildrop-app` and the `taildrop` CLI into `~/.local/bin`, plus a launcher entry. It needs no `sudo`, and the app updates itself in place. Options go after `sh -s --`:
+
+```sh
+curl -fsSL https://github.com/hvnxdr/taildrop/releases/latest/download/install.sh | sh -s -- --version v0.1.7
+curl -fsSL https://github.com/hvnxdr/taildrop/releases/latest/download/install.sh | sh -s -- --uninstall
+```
+
+**Android:** download `taildrop-arm64-v8a.apk` from the [latest release](https://github.com/hvnxdr/taildrop/releases/latest).
+
+**From source:** `scripts/install-linux.sh` builds this checkout and installs it the same way.
+
 ## Workspace layout
 
 | Path | Description |
