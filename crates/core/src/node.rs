@@ -14,11 +14,11 @@ use uuid::Uuid;
 
 use crate::DEFAULT_PORT;
 use crate::client::{
-    build_http_client, fetch_peer_gossip, hash_file, probe_peer, send_offer,
+    build_http_client, build_http_client_for_port, fetch_peer_gossip, hash_file, probe_peer,
+    send_offer,
 };
-use crate::identity::{
-    DeviceIdentity, TrustStore, default_config_dir, default_download_dir,
-};
+use crate::identity::{DeviceIdentity, TrustStore, default_config_dir, default_download_dir};
+use crate::known_peers::KnownPeersStore;
 use crate::protocol::{
     DeviceInfo, DropEvent, FileMeta, GossipPeer, OfferPayload, OfferRequest, OfferResponse,
     OfferStatus, PeerStatus,
@@ -36,6 +36,9 @@ pub struct NodeConfig {
     pub device_name: Option<String>,
     pub auto_accept_default: bool,
     pub ephemeral_identity: bool,
+    /// Ask Tailscale (LocalAPI or CLI) for the tailnet's devices. Never available on Android;
+    /// when off or unavailable, peers come from saved, learned, gossiped and cached devices.
+    pub tailscale_discovery: bool,
 }
 
 impl Default for NodeConfig {
@@ -48,6 +51,7 @@ impl Default for NodeConfig {
             device_name: None,
             auto_accept_default: true,
             ephemeral_identity: false,
+            tailscale_discovery: true,
         }
     }
 }
@@ -87,6 +91,8 @@ pub struct TaildropNode {
     peers: Arc<RwLock<Vec<PeerStatus>>>,
     records: Arc<RwLock<Vec<DropRecord>>>,
     saved_peers: Arc<RwLock<SavedPeersStore>>,
+    known_peers: Arc<RwLock<KnownPeersStore>>,
+    tailscale_discovery: bool,
     tailscale_status: Arc<RwLock<Option<TailscaleStatus>>>,
 }
 
@@ -120,7 +126,24 @@ impl TaildropNode {
             }
         };
 
-        let ts_status = discover_status().await.ok();
+        let known_peers = if config.ephemeral_identity {
+            KnownPeersStore::in_memory()
+        } else {
+            match KnownPeersStore::load_or_create(&config.config_dir) {
+                Ok(store) => store,
+                Err(err) => {
+                    warn!("failed to load known peers, using in-memory store: {err:#}");
+                    KnownPeersStore::in_memory()
+                }
+            }
+        };
+
+        let tailscale_discovery = config.tailscale_discovery && !cfg!(target_os = "android");
+        let ts_status = if tailscale_discovery {
+            discover_status().await.ok()
+        } else {
+            None
+        };
         let ts_user_id = ts_status.as_ref().and_then(|s| s.self_user_id());
 
         let bind_addr = config.bind_addr.unwrap_or_else(|| {
@@ -145,6 +168,7 @@ impl TaildropNode {
             pending_incoming: Arc::new(RwLock::new(HashMap::new())),
             pending_outgoing: Arc::new(RwLock::new(Vec::new())),
             gossip_peers: Arc::new(RwLock::new(Vec::new())),
+            learned_peers: Arc::new(RwLock::new(HashSet::new())),
             http_client,
             events: events.clone(),
         };
@@ -152,9 +176,14 @@ impl TaildropNode {
         let (listen_addr, _handle) = start_server(bind_addr, server_state.clone()).await?;
         let mut server_state = server_state;
         server_state.listen_port = listen_addr.port();
+        // Peers we probe learn our port from this client's header and can probe back.
+        server_state.http_client = build_http_client_for_port(listen_addr.port());
 
         // Seed the gossip list with our own Tailscale identity when available.
-        if let Some(self_peer) = ts_status.as_ref().and_then(|status| status.self_peer.as_ref()) {
+        if let Some(self_peer) = ts_status
+            .as_ref()
+            .and_then(|status| status.self_peer.as_ref())
+        {
             if let Some(ip) = self_peer.ipv4 {
                 let self_gossip = GossipPeer {
                     name: identity.name.clone(),
@@ -266,6 +295,8 @@ impl TaildropNode {
             peers: Arc::new(RwLock::new(Vec::new())),
             records,
             saved_peers: Arc::new(RwLock::new(saved_peers)),
+            known_peers: Arc::new(RwLock::new(known_peers)),
+            tailscale_discovery,
             tailscale_status: Arc::new(RwLock::new(ts_status)),
         })
     }
@@ -364,9 +395,7 @@ impl TaildropNode {
             let gossip_peers: Vec<GossipPeer> = list
                 .into_iter()
                 .filter(|gp| {
-                    gp.addr.port() != 0
-                        && !gp.addr.ip().is_unspecified()
-                        && seen.insert(gp.addr)
+                    gp.addr.port() != 0 && !gp.addr.ip().is_unspecified() && seen.insert(gp.addr)
                 })
                 .collect();
             let self_device_id = self.identity.device_id.clone();
@@ -423,7 +452,7 @@ impl TaildropNode {
         let client = self.server_state.http_client.clone();
         let saved = self.saved_peers.read().await.list();
 
-        let discovered = if cfg!(target_os = "android") {
+        let discovered = if !self.tailscale_discovery {
             *self.tailscale_status.write().await = None;
             None
         } else {
@@ -436,10 +465,14 @@ impl TaildropNode {
                 }
                 Err(err) => {
                     *self.tailscale_status.write().await = None;
-                    if saved.is_empty() && detect_tailscale_ipv4().is_none() {
+                    let nothing_cached = self.known_peers.read().await.peers.is_empty()
+                        && self.server_state.learned_peers.read().await.is_empty();
+                    if saved.is_empty() && nothing_cached && detect_tailscale_ipv4().is_none() {
                         return Err(err);
                     }
-                    warn!("Tailscale status unavailable ({err}); falling back to saved manual peers");
+                    warn!(
+                        "Tailscale status unavailable ({err}); falling back to saved manual peers"
+                    );
                     None
                 }
             }
@@ -464,9 +497,8 @@ impl TaildropNode {
                             None
                         };
                         PeerStatus {
-                            name: device_info
-                                .as_ref()
-                                .map(|d| d.name.clone())
+                            name: tailscale_short_name(&peer.dns_name)
+                                .or_else(|| device_info.as_ref().map(|d| d.name.clone()))
                                 .unwrap_or_else(|| peer.host_name.clone()),
                             dns_name: peer.dns_name.clone(),
                             os: peer.os.clone(),
@@ -480,6 +512,42 @@ impl TaildropNode {
                 })
                 .collect::<Vec<_>>()
         });
+
+        // Without Tailscale's device list, also probe back every Taildrop peer that probed us
+        // and pull its gossip; this is how a phone finds the tailnet without a manual add.
+        let fallback = discovered.is_none();
+        let saved_addrs: HashSet<SocketAddr> = saved.iter().map(|p| p.addr).collect();
+        let learned: Vec<SocketAddr> = if fallback {
+            self.server_state
+                .learned_peers
+                .read()
+                .await
+                .iter()
+                .copied()
+                .filter(|addr| *addr != self.listen_addr && !saved_addrs.contains(addr))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let self_device_id = self.identity.device_id.clone();
+        let learned_probes = learned
+            .into_iter()
+            .map(|addr| {
+                let client = client.clone();
+                let self_device_id = self_device_id.clone();
+                async move {
+                    let info = probe_peer(&client, addr)
+                        .await
+                        .filter(|info| info.device_id != self_device_id);
+                    let Some(info) = info else {
+                        return (addr, None);
+                    };
+                    let gossip = fetch_peer_gossip(&client, addr).await;
+                    let saved = SavedPeer { addr, label: None };
+                    (addr, Some((manual_peer_status(&saved, Some(info)), gossip)))
+                }
+            })
+            .collect::<Vec<_>>();
 
         let manual_probes = saved
             .into_iter()
@@ -499,7 +567,7 @@ impl TaildropNode {
             })
             .collect::<Vec<_>>();
 
-        let (tailscale_results, manual_results) = tokio::join!(
+        let (tailscale_results, manual_results, learned_results) = tokio::join!(
             async move {
                 match tailscale_probes {
                     Some(probes) => join_all(probes).await,
@@ -507,6 +575,7 @@ impl TaildropNode {
                 }
             },
             join_all(manual_probes),
+            join_all(learned_probes),
         );
 
         let mut results = tailscale_results;
@@ -515,6 +584,26 @@ impl TaildropNode {
             merge_manual_result(&mut results, status);
             if let Some(list) = gossip {
                 gossip_batches.push(list);
+            }
+        }
+        let mut unreachable_learned = Vec::new();
+        for (addr, outcome) in learned_results {
+            match outcome {
+                Some((status, gossip)) => {
+                    if !results.iter().any(|p| p.addr == status.addr) {
+                        results.push(status);
+                    }
+                    if let Some(list) = gossip {
+                        gossip_batches.push(list);
+                    }
+                }
+                None => unreachable_learned.push(addr),
+            }
+        }
+        if !unreachable_learned.is_empty() {
+            let mut learned = self.server_state.learned_peers.write().await;
+            for addr in unreachable_learned {
+                learned.remove(&addr);
             }
         }
 
@@ -528,11 +617,20 @@ impl TaildropNode {
                 }
                 if seen.insert(gp.addr) {
                     gossip_peers.push(gp);
+                } else {
+                    adopt_tailscale_name(&mut results, &gp);
+                }
+            }
+        }
+        // Devices seen before stay listed, offline until they answer.
+        if fallback {
+            for known in self.known_peers.read().await.list() {
+                if seen.insert(known.addr) {
+                    gossip_peers.push(known);
                 }
             }
         }
 
-        let self_device_id = self.identity.device_id.clone();
         let gossip_probes = gossip_peers.into_iter().map(|gp| {
             let client = client.clone();
             let self_device_id = self_device_id.clone();
@@ -545,6 +643,15 @@ impl TaildropNode {
         }
 
         sort_peers(&mut results);
+        if fallback {
+            let learned = results
+                .iter()
+                .filter(|p| !saved_addrs.contains(&p.addr))
+                .map(GossipPeer::from_peer_status);
+            if let Err(err) = self.known_peers.write().await.remember(learned) {
+                warn!("failed to save known peers: {err:#}");
+            }
+        }
         *self.peers.write().await = results.clone();
         self.refresh_gossip_list(&results).await;
         let _ = self
@@ -904,7 +1011,9 @@ fn merge_manual_result(list: &mut Vec<PeerStatus>, manual: PeerStatus) {
             existing.os.clone()
         };
         let same_user = existing.same_user || manual.same_user;
+        let name = tailscale_short_name(&dns_name).unwrap_or_else(|| manual.name.clone());
         *existing = PeerStatus {
+            name,
             dns_name,
             os,
             same_user,
@@ -915,12 +1024,43 @@ fn merge_manual_result(list: &mut Vec<PeerStatus>, manual: PeerStatus) {
     }
 }
 
+/// A peer we reached directly reports only its own device name; when gossip carries its
+/// MagicDNS name, show the Tailscale machine name instead.
+fn adopt_tailscale_name(list: &mut [PeerStatus], gossip: &GossipPeer) {
+    let Some(existing) = list.iter_mut().find(|p| p.addr == gossip.addr) else {
+        return;
+    };
+    if !existing.dns_name.is_empty() {
+        return;
+    }
+    if let Some(name) = tailscale_short_name(&gossip.dns_name) {
+        existing.name = name;
+        existing.dns_name = gossip.dns_name.clone();
+    }
+}
+
 fn merge_peer(list: &mut Vec<PeerStatus>, peer: PeerStatus) {
     if let Some(existing) = list.iter_mut().find(|p| p.addr == peer.addr) {
         *existing = peer;
     } else {
         list.push(peer);
     }
+}
+
+/// Extract the short Tailscale machine name from a MagicDNS FQDN
+/// (e.g. `"my-phone.tailnet.ts.net"` -> `Some("my-phone")`).
+/// Returns `None` for empty strings, raw IPs/socket addresses, or non-FQDN labels.
+fn tailscale_short_name(dns_name: &str) -> Option<String> {
+    let trimmed = dns_name.trim().trim_end_matches('.');
+    if trimmed.is_empty()
+        || !trimmed.contains('.')
+        || trimmed.parse::<IpAddr>().is_ok()
+        || trimmed.parse::<SocketAddr>().is_ok()
+    {
+        return None;
+    }
+    let first = trimmed.split('.').next()?.trim();
+    (!first.is_empty()).then(|| first.to_string())
 }
 
 fn sort_peers(results: &mut [PeerStatus]) {
@@ -946,9 +1086,8 @@ async fn probe_gossip_peer(
     }
     let app_ready = device_info.is_some();
     Some(PeerStatus {
-        name: device_info
-            .as_ref()
-            .map(|info| info.name.clone())
+        name: tailscale_short_name(&gossip.dns_name)
+            .or_else(|| device_info.as_ref().map(|info| info.name.clone()))
             .unwrap_or_else(|| gossip.name.clone()),
         dns_name: gossip.dns_name.clone(),
         os: device_info
@@ -966,6 +1105,7 @@ async fn probe_gossip_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use std::time::Duration;
 
     async fn spawn_test_node(name: &str, auto_accept: bool, dir: PathBuf) -> TaildropNode {
@@ -977,6 +1117,7 @@ mod tests {
             device_name: Some(name.into()),
             auto_accept_default: auto_accept,
             ephemeral_identity: true,
+            tailscale_discovery: false,
         })
         .await
         .expect("start test node")
@@ -1053,7 +1194,9 @@ mod tests {
         let mut rx_b = node_b.subscribe();
 
         let src_file = tmp_a.path().join("secret.txt");
-        fs::write(&src_file, b"top secret p2p payload").await.unwrap();
+        fs::write(&src_file, b"top secret p2p payload")
+            .await
+            .unwrap();
 
         let resp = node_a
             .send_files(node_b.listen_addr, "beta".into(), vec![src_file])
@@ -1073,7 +1216,102 @@ mod tests {
         .await
         .expect("accepted transfer should complete");
 
-        assert_eq!(fs::read(&saved[0]).await.unwrap(), b"top secret p2p payload");
+        assert_eq!(
+            fs::read(&saved[0]).await.unwrap(),
+            b"top secret p2p payload"
+        );
+    }
+
+    /// A node like the Android app: no Tailscale device list, identity and caches on disk.
+    async fn spawn_phone_node(config_dir: &Path) -> TaildropNode {
+        TaildropNode::start(NodeConfig {
+            bind_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            port: 0,
+            config_dir: config_dir.to_path_buf(),
+            download_dir: config_dir.join("downloads"),
+            device_name: Some("phone".into()),
+            auto_accept_default: true,
+            ephemeral_identity: false,
+            tailscale_discovery: false,
+        })
+        .await
+        .expect("start phone node")
+    }
+
+    #[tokio::test]
+    async fn phone_learns_a_desktop_that_probed_it_and_its_gossip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phone = spawn_phone_node(&tmp.path().join("phone")).await;
+        let desktop = spawn_test_node("desktop", true, tmp.path().join("desktop")).await;
+        let server = spawn_test_node("server", true, tmp.path().join("server")).await;
+
+        // The desktop knows the server and probes the phone, as its own refresh would.
+        desktop
+            .add_manual_peer(&server.listen_addr.to_string())
+            .await
+            .unwrap();
+        desktop
+            .add_manual_peer(&phone.listen_addr.to_string())
+            .await
+            .unwrap();
+
+        // The phone was never told about either device.
+        assert!(phone.manual_peers().await.is_empty());
+        let peers = phone.refresh_peers(0).await.unwrap();
+        let ready = |addr| peers.iter().any(|p| p.addr == addr && p.app_ready);
+        assert!(
+            ready(desktop.listen_addr),
+            "desktop learned from its probe: {peers:?}"
+        );
+        assert!(
+            ready(server.listen_addr),
+            "server learned from desktop gossip: {peers:?}"
+        );
+        assert!(peers.iter().all(|p| p.addr != phone.listen_addr));
+    }
+
+    #[tokio::test]
+    async fn phone_keeps_listing_known_devices_after_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phone_dir = tmp.path().join("phone");
+        let desktop = spawn_test_node("desktop", true, tmp.path().join("desktop")).await;
+        {
+            let phone = spawn_phone_node(&phone_dir).await;
+            desktop
+                .add_manual_peer(&phone.listen_addr.to_string())
+                .await
+                .unwrap();
+            phone.refresh_peers(0).await.unwrap();
+        }
+
+        // A device seen before that no longer answers.
+        let gone: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let mut cache = KnownPeersStore::load_or_create(&phone_dir).unwrap();
+        cache
+            .remember([GossipPeer {
+                name: "old-laptop".into(),
+                dns_name: String::new(),
+                os: "linux".into(),
+                addr: gone,
+                online: true,
+            }])
+            .unwrap();
+
+        // After a restart nobody has probed the phone yet, and there are no saved peers.
+        let phone = spawn_phone_node(&phone_dir).await;
+        let peers = phone.refresh_peers(0).await.unwrap();
+        assert!(
+            peers
+                .iter()
+                .any(|p| p.addr == desktop.listen_addr && p.app_ready),
+            "cached desktop answers again: {peers:?}"
+        );
+        let old = peers
+            .iter()
+            .find(|p| p.addr == gone)
+            .expect("old laptop stays listed");
+        assert_eq!(old.name, "old-laptop");
+        assert!(!old.online && !old.app_ready);
     }
 
     #[tokio::test]
@@ -1109,9 +1347,11 @@ mod tests {
         assert_eq!(saved[0].addr, node_b.listen_addr);
 
         let peers = node_a.peers().await;
-        assert!(peers
-            .iter()
-            .any(|p| p.addr == node_b.listen_addr && p.app_ready));
+        assert!(
+            peers
+                .iter()
+                .any(|p| p.addr == node_b.listen_addr && p.app_ready)
+        );
 
         let got_update = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -1131,25 +1371,31 @@ mod tests {
         let gossip_a = fetch_peer_gossip(&client, node_a.listen_addr)
             .await
             .expect("node_a gossip");
-        assert!(gossip_a
-            .iter()
-            .any(|p| p.addr == node_b.listen_addr && p.name == "beta"));
+        assert!(
+            gossip_a
+                .iter()
+                .any(|p| p.addr == node_b.listen_addr && p.name == "beta")
+        );
 
         let gossip_b = fetch_peer_gossip(&client, node_b.listen_addr)
             .await
             .expect("node_b gossip");
-        assert!(gossip_b.iter().any(|p| {
-            p.name == "beta" && p.addr.port() == node_b.listen_addr.port()
-        }));
+        assert!(
+            gossip_b
+                .iter()
+                .any(|p| { p.name == "beta" && p.addr.port() == node_b.listen_addr.port() })
+        );
 
         // Removal updates saved peers and the live peer list.
         node_a.remove_manual_peer(node_b.listen_addr).await.unwrap();
         assert!(node_a.manual_peers().await.is_empty());
-        assert!(node_a
-            .peers()
-            .await
-            .iter()
-            .all(|p| p.addr != node_b.listen_addr));
+        assert!(
+            node_a
+                .peers()
+                .await
+                .iter()
+                .all(|p| p.addr != node_b.listen_addr)
+        );
     }
 
     #[tokio::test]
@@ -1163,6 +1409,7 @@ mod tests {
             device_name: Some("wildcard".into()),
             auto_accept_default: true,
             ephemeral_identity: true,
+            tailscale_discovery: false,
         })
         .await
         .expect("start wildcard-bound node");
@@ -1198,6 +1445,7 @@ mod tests {
             device_name: Some("sender".into()),
             auto_accept_default: true,
             ephemeral_identity: true,
+            tailscale_discovery: false,
         })
         .await
         .unwrap();

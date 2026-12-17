@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -19,7 +19,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::PROTOCOL_VERSION;
-use crate::client::pull_offer_files;
+use crate::client::{PORT_HEADER, pull_offer_files};
 use crate::identity::{DeviceIdentity, TrustPolicy, TrustStore};
 use crate::protocol::{
     DeviceInfo, DropEvent, GossipPeer, OfferPayload, OfferRequest, OfferResponse, OfferStatus,
@@ -44,6 +44,8 @@ pub struct ServerState {
     pub pending_outgoing: Arc<RwLock<Vec<OfferRequest>>>,
     /// Peers this node knows about, served over `GET /v1/peers` for peer gossip.
     pub gossip_peers: Arc<RwLock<Vec<GossipPeer>>>,
+    /// Taildrop endpoints that probed us (`GET /v1/info`), probed back on the next refresh.
+    pub learned_peers: Arc<RwLock<HashSet<SocketAddr>>>,
     pub http_client: Client,
     pub events: broadcast::Sender<DropEvent>,
 }
@@ -94,14 +96,34 @@ pub async fn start_server(
 
     let handle = tokio::spawn(async move {
         info!(%local_addr, "taildrop P2P server listening");
-        if let Err(err) = axum::serve(listener, app).await {
+        let service = app.into_make_service_with_connect_info::<SocketAddr>();
+        if let Err(err) = axum::serve(listener, service).await {
             error!("taildrop HTTP server exited with error: {err}");
         }
     });
     Ok((local_addr, handle))
 }
 
-async fn handle_info(State(state): State<ServerState>) -> Json<DeviceInfo> {
+/// Most callers remembered between refreshes.
+const MAX_LEARNED_PEERS: usize = 256;
+
+async fn handle_info(
+    State(state): State<ServerState>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Json<DeviceInfo> {
+    // Older peers don't announce a port; Taildrop listens on the same one everywhere.
+    let caller_port = headers
+        .get(PORT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(state.listen_port);
+    if caller_port != 0 {
+        let mut learned = state.learned_peers.write().await;
+        if learned.len() < MAX_LEARNED_PEERS {
+            learned.insert(SocketAddr::new(remote.ip(), caller_port));
+        }
+    }
     let ts_user = *state.tailscale_user_id.read().await;
     Json(DeviceInfo {
         device_id: state.identity.device_id.clone(),
@@ -133,11 +155,13 @@ async fn handle_offer(
 
     let policy = {
         let store = state.trust_store.read().await;
-        store.policy_for(&offer.sender_device_id).unwrap_or(if state.auto_accept_default {
-            TrustPolicy::AutoAccept
-        } else {
-            TrustPolicy::Prompt
-        })
+        store
+            .policy_for(&offer.sender_device_id)
+            .unwrap_or(if state.auto_accept_default {
+                TrustPolicy::AutoAccept
+            } else {
+                TrustPolicy::Prompt
+            })
     };
 
     match policy {
@@ -151,7 +175,9 @@ async fn handle_offer(
         )
             .into_response(),
         TrustPolicy::AutoAccept => {
-            let _ = state.events.send(DropEvent::OfferAutoAccepted(offer.clone()));
+            let _ = state
+                .events
+                .send(DropEvent::OfferAutoAccepted(offer.clone()));
             if matches!(offer.payload, OfferPayload::Files { .. }) {
                 state.spawn_pull(offer.clone());
             }
@@ -201,7 +227,10 @@ async fn handle_transfer(
     let mut file = match File::open(&entry.path).await {
         Ok(f) => f,
         Err(err) => {
-            error!("failed to open outgoing file {}: {err}", entry.path.display());
+            error!(
+                "failed to open outgoing file {}: {err}",
+                entry.path.display()
+            );
             return (StatusCode::INTERNAL_SERVER_ERROR, "failed to open file").into_response();
         }
     };
@@ -230,7 +259,10 @@ async fn handle_transfer(
             .status(StatusCode::PARTIAL_CONTENT)
             .header(header::ACCEPT_RANGES, "bytes")
             .header(header::CONTENT_LENGTH, len.to_string())
-            .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+            .header(
+                header::CONTENT_RANGE,
+                format!("bytes {start}-{end}/{total}"),
+            )
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .body(body)
             .unwrap()

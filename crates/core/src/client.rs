@@ -15,9 +15,24 @@ use crate::protocol::{
     TransferProgress,
 };
 
+/// Request header carrying the sender's own listen port, so a peer that receives a probe
+/// from us can probe back (and remember us) without a manual add.
+pub const PORT_HEADER: &str = "x-taildrop-port";
+
 pub fn build_http_client() -> Client {
     Client::builder()
         .connect_timeout(Duration::from_secs(3))
+        .build()
+        .expect("failed to build reqwest client")
+}
+
+/// [`build_http_client`] that also announces this node's listen port on every request.
+pub fn build_http_client_for_port(listen_port: u16) -> Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(PORT_HEADER, reqwest::header::HeaderValue::from(listen_port));
+    Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .default_headers(headers)
         .build()
         .expect("failed to build reqwest client")
 }
