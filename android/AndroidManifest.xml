@@ -56,6 +56,11 @@
             android:name="dev.hvnxdr.taildrop.UpdateInstallReceiver"
             android:exported="false" />
         <provider
+            android:name="dev.hvnxdr.taildrop.TaildropFileProvider"
+            android:authorities="dev.hvnxdr.taildrop.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+        <provider
             android:name="dev.rune.RuneClipboardProvider"
             android:authorities="dev.hvnxdr.taildrop.rune.clipboard"
             android:exported="false"

@@ -109,15 +109,24 @@ pub(crate) struct Notice {
 
 impl Notice {
     pub(crate) fn info(text: impl Into<String>) -> Self {
-        Self { kind: NoticeKind::Info, text: text.into() }
+        Self {
+            kind: NoticeKind::Info,
+            text: text.into(),
+        }
     }
 
     pub(crate) fn success(text: impl Into<String>) -> Self {
-        Self { kind: NoticeKind::Success, text: text.into() }
+        Self {
+            kind: NoticeKind::Success,
+            text: text.into(),
+        }
     }
 
     pub(crate) fn error(text: impl Into<String>) -> Self {
-        Self { kind: NoticeKind::Error, text: text.into() }
+        Self {
+            kind: NoticeKind::Error,
+            text: text.into(),
+        }
     }
 }
 
@@ -211,7 +220,9 @@ pub(crate) fn attach_commands(sender: UnboundedSender<Command>) {
 }
 
 pub(crate) fn send_command(command: Command) -> bool {
-    COMMANDS.get().is_some_and(|sender| sender.send(command).is_ok())
+    COMMANDS
+        .get()
+        .is_some_and(|sender| sender.send(command).is_ok())
 }
 
 /// Keep an explicit peer choice while it still exists; otherwise pick the first ready peer.
@@ -258,12 +269,16 @@ pub(crate) fn merge_records(s: &mut State, snapshot: Vec<DropRecord>) {
         }
     }
     if changed {
-        s.records.sort_by(|a, b| b.timestamp_unix.cmp(&a.timestamp_unix));
+        s.records
+            .sort_by(|a, b| b.timestamp_unix.cmp(&a.timestamp_unix));
     }
 }
 
 fn insert_incoming(s: &mut State, offer: &OfferRequest, status: DropStatus) {
-    if s.records.iter().any(|record| record.offer_id == offer.offer_id) {
+    if s.records
+        .iter()
+        .any(|record| record.offer_id == offer.offer_id)
+    {
         return;
     }
     s.records.insert(
@@ -295,7 +310,11 @@ pub(crate) fn apply_drop_event(s: &mut State, event: &DropEvent) {
             insert_incoming(s, offer, status);
         }
         DropEvent::OfferStatusChanged { offer_id, status } => {
-            if let Some(record) = s.records.iter_mut().find(|record| record.offer_id == *offer_id) {
+            if let Some(record) = s
+                .records
+                .iter_mut()
+                .find(|record| record.offer_id == *offer_id)
+            {
                 record.status = match status {
                     OfferStatus::Accepted => match &record.payload {
                         OfferPayload::Files { files } => DropStatus::Transferring {
@@ -325,13 +344,21 @@ pub(crate) fn apply_drop_event(s: &mut State, event: &DropEvent) {
             offer_id,
             saved_paths,
         } => {
-            if let Some(record) = s.records.iter_mut().find(|record| record.offer_id == *offer_id) {
+            if let Some(record) = s
+                .records
+                .iter_mut()
+                .find(|record| record.offer_id == *offer_id)
+            {
                 record.status = DropStatus::Completed;
                 record.saved_paths = saved_paths.clone();
             }
         }
         DropEvent::TransferFailed { offer_id, error } => {
-            if let Some(record) = s.records.iter_mut().find(|record| record.offer_id == *offer_id) {
+            if let Some(record) = s
+                .records
+                .iter_mut()
+                .find(|record| record.offer_id == *offer_id)
+            {
                 record.status = DropStatus::Failed(error.clone());
             }
             s.notice = Some(Notice::error(format!("Transfer failed: {error}")));
@@ -345,7 +372,9 @@ pub(crate) fn request_refresh(s: &mut State) {
         s.refreshing = true;
         s.notice = None;
     } else {
-        s.notice = Some(Notice::error("The live Taildrop service is not running in this view."));
+        s.notice = Some(Notice::error(
+            "The live Taildrop service is not running in this view.",
+        ));
     }
 }
 
@@ -444,7 +473,9 @@ pub(crate) fn send_files(s: &mut State, paths: Vec<PathBuf>) {
         };
         s.notice = Some(Notice::info(format!("Sending {what} to {}…", peer.name)));
     } else {
-        s.notice = Some(Notice::error("The live Taildrop service is not running in this view."));
+        s.notice = Some(Notice::error(
+            "The live Taildrop service is not running in this view.",
+        ));
     }
 }
 
@@ -479,7 +510,9 @@ pub(crate) fn send_quick(s: &mut State) {
         s.quick_send.clear();
         s.notice = Some(Notice::info(format!("Sending {what} to {}…", peer.name)));
     } else {
-        s.notice = Some(Notice::error("The live Taildrop service is not running in this view."));
+        s.notice = Some(Notice::error(
+            "The live Taildrop service is not running in this view.",
+        ));
     }
 }
 
@@ -497,7 +530,9 @@ pub(crate) fn receive_share(s: &mut State, content: SharedContent) {
             files: content.files,
         }) {
             s.pending_share = None;
-            s.notice = Some(Notice::error("The live Taildrop service is not running in this view."));
+            s.notice = Some(Notice::error(
+                "The live Taildrop service is not running in this view.",
+            ));
         }
         return;
     }
@@ -507,7 +542,13 @@ pub(crate) fn receive_share(s: &mut State, content: SharedContent) {
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty())
-        .or_else(|| content.subject.as_deref().map(str::trim).filter(|t| !t.is_empty()));
+        .or_else(|| {
+            content
+                .subject
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+        });
     let Some(text) = text else {
         return;
     };
@@ -604,7 +645,9 @@ pub(crate) fn submit_add_peer(s: &mut State) {
     if send_command(Command::AddPeer(target.clone())) {
         s.notice = Some(Notice::info(format!("Adding {target}…")));
     } else {
-        s.notice = Some(Notice::error("The live Taildrop service is not running in this view."));
+        s.notice = Some(Notice::error(
+            "The live Taildrop service is not running in this view.",
+        ));
     }
 }
 
@@ -612,7 +655,9 @@ pub(crate) fn accept_offer(s: &mut State, offer_id: Uuid) {
     if send_command(Command::AcceptOffer(offer_id)) {
         s.notice = None;
     } else {
-        s.notice = Some(Notice::error("The live Taildrop service is not running in this view."));
+        s.notice = Some(Notice::error(
+            "The live Taildrop service is not running in this view.",
+        ));
     }
 }
 
@@ -620,7 +665,9 @@ pub(crate) fn decline_offer(s: &mut State, offer_id: Uuid) {
     if send_command(Command::DeclineOffer(offer_id)) {
         s.notice = None;
     } else {
-        s.notice = Some(Notice::error("The live Taildrop service is not running in this view."));
+        s.notice = Some(Notice::error(
+            "The live Taildrop service is not running in this view.",
+        ));
     }
 }
 
@@ -631,7 +678,14 @@ pub(crate) fn unix_now() -> u64 {
         .as_secs()
 }
 
-fn demo_peer(name: &str, os: &str, dns_name: &str, ip: [u8; 4], online: bool, app_ready: bool) -> PeerStatus {
+fn demo_peer(
+    name: &str,
+    os: &str,
+    dns_name: &str,
+    ip: [u8; 4],
+    online: bool,
+    app_ready: bool,
+) -> PeerStatus {
     PeerStatus {
         name: name.to_string(),
         dns_name: dns_name.to_string(),
@@ -804,4 +858,131 @@ pub(crate) fn demo_scene(s: &mut State) {
     ];
     s.quick_send = TextEdit::new("");
     s.add_peer_input = TextEdit::new("");
+}
+
+pub(crate) fn empty_scene(s: &mut State) {
+    demo_scene(s);
+    s.peers.clear();
+    s.selected = None;
+    s.records.clear();
+    s.refreshing = false;
+}
+
+pub(crate) fn scanning_scene(s: &mut State) {
+    empty_scene(s);
+    s.refreshing = true;
+}
+
+pub(crate) fn ready_empty_scene(s: &mut State) {
+    demo_scene(s);
+    s.records.clear();
+}
+
+pub(crate) fn add_device_scene(s: &mut State) {
+    demo_scene(s);
+    s.add_peer_open = true;
+    s.add_peer_input = TextEdit::new("100.64.0.42");
+}
+
+pub(crate) fn add_device_error_scene(s: &mut State) {
+    add_device_scene(s);
+    s.add_peer_input = TextEdit::new("my-laptop");
+    s.notice = Some(Notice::error(
+        "Couldn't add my-laptop: host 'my-laptop' did not resolve to any address",
+    ));
+}
+
+pub(crate) fn statuses_scene(s: &mut State) {
+    demo_scene(s);
+    let now = unix_now();
+    s.notice = Some(Notice::error("Couldn't reach Studio PC on port 7331"));
+    s.records = vec![
+        demo_record(
+            0x11,
+            DropDirection::Outgoing,
+            "ThinkPad X1",
+            OfferPayload::Files {
+                files: vec![FileMeta {
+                    id: "st-1".into(),
+                    name: "Release-v0.2.tar.gz".into(),
+                    size: 42_100_000,
+                    sha256: None,
+                }],
+            },
+            DropStatus::PendingApproval,
+            Vec::new(),
+            now.saturating_sub(15),
+        ),
+        demo_record(
+            0x12,
+            DropDirection::Outgoing,
+            "Pixel 9",
+            OfferPayload::Files {
+                files: vec![FileMeta {
+                    id: "st-2".into(),
+                    name: "Raw-Footage.mov".into(),
+                    size: 310_000_000,
+                    sha256: None,
+                }],
+            },
+            DropStatus::Rejected,
+            Vec::new(),
+            now.saturating_sub(180),
+        ),
+        demo_record(
+            0x13,
+            DropDirection::Outgoing,
+            "Studio PC",
+            OfferPayload::Files {
+                files: vec![FileMeta {
+                    id: "st-3".into(),
+                    name: "Build-Logs.zip".into(),
+                    size: 4_800_000,
+                    sha256: None,
+                }],
+            },
+            DropStatus::Failed("connection refused".into()),
+            Vec::new(),
+            now.saturating_sub(420),
+        ),
+    ];
+}
+
+pub(crate) fn drop_overlay_scene(s: &mut State) {
+    demo_scene(s);
+    s.drop_hover = true;
+}
+
+pub(crate) fn pending_share_scene(s: &mut State) {
+    demo_scene(s);
+    s.pending_share = Some(PendingShare::Files {
+        id: Uuid::from_u128(0x99),
+        paths: vec![
+            PathBuf::from("/tmp/IMG_2026.jpg"),
+            PathBuf::from("/tmp/IMG_2027.jpg"),
+        ],
+        summary: "2 photos (6.4 MB)".into(),
+    });
+}
+
+pub(crate) fn settings_update_scene(s: &mut State) {
+    demo_scene(s);
+    s.settings_open = true;
+    s.available_update = Some(AvailableUpdate {
+        version: "0.1.6".into(),
+        download_url: "https://example.invalid/taildrop.tar.gz".into(),
+        size_bytes: Some(14_200_000),
+        notes: Some(
+            "Hex design system, Wayland rounded corners, and Tailscale machine names.".into(),
+        ),
+    });
+}
+
+pub(crate) fn settings_downloading_scene(s: &mut State) {
+    settings_update_scene(s);
+    s.update_download = Some(UpdateDownload {
+        version: "0.1.6".into(),
+        downloaded: 8_800_000,
+        total: 14_200_000,
+    });
 }

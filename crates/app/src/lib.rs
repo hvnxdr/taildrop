@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod open_file;
 mod state;
 #[cfg(not(target_os = "android"))]
 mod tray;
@@ -30,9 +31,24 @@ fn on_share(s: &mut state::State, content: rune::SharedContent, _tx: &mut rune::
 }
 
 fn app_spec(size: (f32, f32), min_size: Option<(f32, f32)>) -> AppSpec<state::State> {
+    rune::text::set_pretty_wrap(true);
     AppSpec::<state::State> {
         min_size,
-        scenes: &[("demo", state::demo_scene)],
+        fonts: rune_theme_opencode::FONTS,
+        families: rune_theme_opencode::FAMILIES,
+        scenes: &[
+            ("demo", state::demo_scene),
+            ("empty", state::empty_scene),
+            ("scanning", state::scanning_scene),
+            ("ready-empty", state::ready_empty_scene),
+            ("add-device", state::add_device_scene),
+            ("add-device-error", state::add_device_error_scene),
+            ("statuses", state::statuses_scene),
+            ("drop-overlay", state::drop_overlay_scene),
+            ("pending-share", state::pending_share_scene),
+            ("settings", state::settings_update_scene),
+            ("settings-downloading", state::settings_downloading_scene),
+        ],
         ..AppSpec::new("Taildrop", size, state::init, ui::view)
     }
 }
@@ -45,8 +61,7 @@ pub fn run_desktop() {
     rune::set_app_id(state::APP_ID);
 
     if !headless {
-        let identity = rune_notify::Identity::new(state::APP_ID, "Taildrop")
-            .icon_name("taildrop");
+        let identity = rune_notify::Identity::new(state::APP_ID, "Taildrop").icon_name("taildrop");
         if let Err(err) = rune_notify::register(&identity) {
             tracing::warn!("notification registration skipped: {err}");
         }
