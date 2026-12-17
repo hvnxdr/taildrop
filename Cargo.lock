@@ -3443,10 +3443,13 @@ name = "taildrop-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
+ "reqwest",
  "rune",
  "rune-notify",
  "serde_json",
  "taildrop-core",
+ "tear-pbt",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -3460,6 +3463,7 @@ dependencies = [
  "anyhow",
  "clap",
  "taildrop-core",
+ "tear-pbt",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -3483,12 +3487,42 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tear-pbt",
  "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "tear-pbt"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=09cded98b81927dfdd06a8f3c24d3e60f52899ca#09cded98b81927dfdd06a8f3c24d3e60f52899ca"
+dependencies = [
+ "serde_json",
+ "tear-pbt-core",
+ "tear-pbt-macros",
+]
+
+[[package]]
+name = "tear-pbt-core"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=09cded98b81927dfdd06a8f3c24d3e60f52899ca#09cded98b81927dfdd06a8f3c24d3e60f52899ca"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "tear-pbt-macros"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=09cded98b81927dfdd06a8f3c24d3e60f52899ca#09cded98b81927dfdd06a8f3c24d3e60f52899ca"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]

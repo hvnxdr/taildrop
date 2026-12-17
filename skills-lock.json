@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "tear": {
+      "commit": "09cded98b81927dfdd06a8f3c24d3e60f52899ca",
+      "computedHash": "68e80d5f8827c308a9ef0715717a5b3adaa0e97849f326848679a93ed204c23e",
+      "skillPath": "skills/tear/SKILL.md",
+      "source": "anomalyco/tear",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

@@ -15,3 +15,6 @@ taildrop-core.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tear-pbt.workspace = true

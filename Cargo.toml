@@ -37,6 +37,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 rune = { git = "https://github.com/anomalyco/rune", rev = "d51c45da827269bfa776d7a68d550a80645d1857" }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "d51c45da827269bfa776d7a68d550a80645d1857" }
+tear-host = { git = "https://github.com/anomalyco/tear", rev = "09cded98b81927dfdd06a8f3c24d3e60f52899ca" }
+tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "09cded98b81927dfdd06a8f3c24d3e60f52899ca" }
 
 taildrop-core = { path = "crates/core" }
 
