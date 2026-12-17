@@ -692,7 +692,7 @@ fn feed_row(record: &DropRecord, n: Palette, pad_left: f32, pad_right: f32) -> E
             .child(icon_button(
                 format!("{offer_key}/open"),
                 "Open",
-                external_link_icon(n.ink_2, 15.0),
+                file_icon(n.ink_2, 15.0),
                 n,
                 IconTone::Ghost,
                 26.0,
@@ -1868,7 +1868,7 @@ fn dot(color: Color, size: f32) -> El {
 }
 
 // ---------------------------------------------------------------------------
-// Monochrome vector icons (16×16 viewBox, SVG path data rendered by Rune)
+// Monochrome vector icons (16×16 viewBox unless noted, SVG path data rendered by Rune)
 // ---------------------------------------------------------------------------
 
 fn icon_canvas(shape: Shape, size: f32) -> El {
@@ -1906,16 +1906,18 @@ fn attach_icon(color: Color, size: f32) -> El {
 }
 
 fn send_icon(color: Color, size: f32) -> El {
-    let shape = Shape::new().view_box(16.0, 16.0).fill_svg(
-        "M8 2.75L13.25 8H9.5V13.25H6.5V8H2.75Z",
+    let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(
+        "M8 13V3M3.75 7.25L8 3l4.25 4.25",
+        1.6,
+        LineCap::Round,
         color,
     );
     icon_canvas(shape, size)
 }
 
-fn external_link_icon(color: Color, size: f32) -> El {
+fn file_icon(color: Color, size: f32) -> El {
     let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(
-        "M9.5 2.5h4v4M6.5 9.5l7-7M12 8.5v4.25a1.25 1.25 0 0 1-1.25 1.25h-7.5A1.25 1.25 0 0 1 2 12.75v-7.5A1.25 1.25 0 0 1 3.25 4h4.25",
+        "M9.25 1.75H4.5A1.25 1.25 0 0 0 3.25 3v10a1.25 1.25 0 0 0 1.25 1.25h7A1.25 1.25 0 0 0 12.75 13V5.25ZM9.25 1.75v3.5h3.5",
         1.4,
         LineCap::Round,
         color,
@@ -1943,10 +1945,11 @@ fn close_icon(color: Color, size: f32) -> El {
     icon_canvas(shape, size)
 }
 
+/// Gear drawn on a 24×24 grid; stroke width is in points, so it isn't scaled by the view box.
 fn settings_icon(color: Color, size: f32) -> El {
-    let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(
-        "M8 5.75a2.25 2.25 0 1 0 0 4.5a2.25 2.25 0 1 0 0-4.5M8 2.25v1.5M8 12.25v1.5M2.25 8h1.5M12.25 8h1.5M3.93 3.93l1.06 1.06M11.01 11.01l1.06 1.06M12.07 3.93l-1.06 1.06M4.99 11.01l-1.06 1.06",
-        1.4,
+    let shape = Shape::new().view_box(24.0, 24.0).stroke_svg(
+        "M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915M9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
+        1.3,
         LineCap::Round,
         color,
     );

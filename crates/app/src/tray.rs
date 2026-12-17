@@ -50,7 +50,26 @@ fn tray_icon() -> TrayIcon {
         .point_size(22.0, 22.0)
 }
 
-/// A rounded graphite tile with a near-white upward arrow, supersampled for clean small-size edges.
+/// Strokes of the Taildrop mark (an arrow dropping into a tray) on a 22×22 grid.
+/// Keep in sync with `packaging/linux/taildrop.svg` and `android/res/drawable/`.
+const MARK: [[f32; 4]; 10] = [
+    // Arrow shaft and head.
+    [11.0, 5.0, 11.0, 12.75],
+    [7.75, 9.5, 11.0, 12.75],
+    [14.25, 9.5, 11.0, 12.75],
+    // Tray, with each rounded corner approximated by two chords.
+    [5.75, 14.0, 5.75, 15.5],
+    [5.75, 15.5, 6.19, 16.56],
+    [6.19, 16.56, 7.25, 17.0],
+    [7.25, 17.0, 14.75, 17.0],
+    [14.75, 17.0, 15.81, 16.56],
+    [15.81, 16.56, 16.25, 15.5],
+    [16.25, 15.5, 16.25, 14.0],
+];
+const MARK_GRID: f32 = 22.0;
+const MARK_STROKE: f32 = 1.8;
+
+/// A rounded graphite tile with the near-white mark, supersampled for clean small-size edges.
 fn render_icon(size: u32) -> Vec<u8> {
     const SAMPLES: u32 = 4;
     let mut pixels = vec![0u8; (size * size * 4) as usize];
@@ -97,10 +116,11 @@ fn sample(x: f32, y: f32) -> Option<(f32, f32, f32)> {
         return None;
     }
 
-    // Near-white upward arrow: a rounded shaft plus a triangular head.
-    let shaft = inside_capsule(x, y, 0.5, 0.52, 0.5, 0.80, 0.085);
-    let head = inside_triangle(x, y, (0.5, 0.195), (0.225, 0.555), (0.775, 0.555));
-    if shaft || head {
+    let (mx, my) = (x * MARK_GRID, y * MARK_GRID);
+    if MARK
+        .iter()
+        .any(|&[ax, ay, bx, by]| inside_capsule(mx, my, ax, ay, bx, by, MARK_STROKE / 2.0))
+    {
         return Some((244.0, 244.0, 245.0));
     }
 
@@ -127,17 +147,4 @@ fn inside_capsule(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32, radius: f3
     let t = ((wx * vx + wy * vy) / len2).clamp(0.0, 1.0);
     let (dx, dy) = (x - (ax + vx * t), y - (ay + vy * t));
     dx * dx + dy * dy <= radius * radius
-}
-
-fn inside_triangle(x: f32, y: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> bool {
-    let cross = |p: (f32, f32), q: (f32, f32), r: (f32, f32)| {
-        (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0)
-    };
-    let p = (x, y);
-    let d1 = cross(a, b, p);
-    let d2 = cross(b, c, p);
-    let d3 = cross(c, a, p);
-    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
-    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
-    !(has_neg && has_pos)
 }

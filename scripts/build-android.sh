@@ -324,7 +324,8 @@ OUT="$ANDROID_OUT/$ABI"
 rm -rf "$OUT"
 mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/apk/lib/$ABI" "$ANDROID_OUT"
 
-echo "Linking Android manifest..."
+echo "Compiling Android resources and linking manifest..."
+"$BUILD_TOOLS/aapt2" compile --dir "$ROOT/android/res" -o "$OUT/res.zip"
 AAPT_VERSION_ARGS=()
 if [ -n "$VERSION_NAME" ] || [ -n "$VERSION_CODE" ]; then
   AAPT_VERSION_ARGS+=(--replace-version)
@@ -337,7 +338,10 @@ if [ -n "$VERSION_NAME" ] || [ -n "$VERSION_CODE" ]; then
 fi
 "$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest "$SRC_MANIFEST" \
   ${AAPT_VERSION_ARGS[@]+"${AAPT_VERSION_ARGS[@]}"} \
-  -o "$OUT/unaligned.apk"
+  --java "$OUT/gen" \
+  -o "$OUT/unaligned.apk" "$OUT/res.zip"
+"$JAVA_HOME/bin/javac" --release 11 -d "$OUT/classes" "$OUT/gen/dev/hvnxdr/taildrop/R.java"
+"$JAVA_HOME/bin/jar" cf "$OUT/r-classes.jar" -C "$OUT/classes" .
 
 echo "Compiling Kotlin host (dev.rune + dev.hvnxdr.taildrop)..."
 shopt -s nullglob
@@ -348,10 +352,10 @@ if [ "${#RUNE_KOTLIN_SOURCES[@]}" -eq 0 ] || [ "${#HOST_KOTLIN_SOURCES[@]}" -eq 
   echo "Kotlin sources not found (rune: $RUNE_ANDROID_KT_DIR, host: $ROOT/android/src/main/java/dev/hvnxdr/taildrop)" >&2
   exit 1
 fi
-"$KOTLINC_BIN" -cp "$ANDROID_JAR" -jvm-target 11 -d "$OUT/classes.jar" \
+"$KOTLINC_BIN" -cp "$ANDROID_JAR:$OUT/r-classes.jar" -jvm-target 11 -d "$OUT/classes.jar" \
   "${RUNE_KOTLIN_SOURCES[@]}" "${HOST_KOTLIN_SOURCES[@]}"
 
-D8_INPUTS=("$OUT/classes.jar")
+D8_INPUTS=("$OUT/classes.jar" "$OUT/r-classes.jar")
 if [ -n "$KOTLIN_STDLIB" ]; then
   D8_INPUTS+=("$KOTLIN_STDLIB")
 fi
