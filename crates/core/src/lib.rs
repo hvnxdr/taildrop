@@ -7,6 +7,9 @@ pub mod saved_peers;
 pub mod server;
 pub mod tailscale;
 
+#[cfg(test)]
+mod props;
+
 pub const DEFAULT_PORT: u16 = 7331;
 pub const PROTOCOL_VERSION: &str = "1";
 

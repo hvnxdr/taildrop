@@ -321,7 +321,7 @@ async fn apply_downloaded_update(_archive_path: PathBuf) -> Result<String> {
     bail!("in-app install is not yet supported on this platform")
 }
 
-fn clean_release_notes(raw: &str) -> String {
+pub(crate) fn clean_release_notes(raw: &str) -> String {
     let trimmed = raw
         .lines()
         .map(str::trim)

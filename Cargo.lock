@@ -3260,6 +3260,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "taildrop-model"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "taildrop-core",
+ "tear-host",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "tear-host"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=09cded98b81927dfdd06a8f3c24d3e60f52899ca#09cded98b81927dfdd06a8f3c24d3e60f52899ca"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tear-protocol",
+]
+
+[[package]]
 name = "tear-pbt"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/tear?rev=09cded98b81927dfdd06a8f3c24d3e60f52899ca#09cded98b81927dfdd06a8f3c24d3e60f52899ca"
@@ -3286,6 +3311,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tear-protocol"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=09cded98b81927dfdd06a8f3c24d3e60f52899ca#09cded98b81927dfdd06a8f3c24d3e60f52899ca"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

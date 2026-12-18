@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod open_file;
+#[cfg(test)]
+mod props;
 mod state;
 #[cfg(not(target_os = "android"))]
 mod tray;

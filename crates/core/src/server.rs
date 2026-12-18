@@ -289,7 +289,7 @@ async fn handle_peers(State(state): State<ServerState>) -> Json<Vec<GossipPeer>>
     Json(list)
 }
 
-fn parse_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
+pub(crate) fn parse_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
     let rest = header_val.strip_prefix("bytes=")?;
     let first = rest.split(',').next()?.trim();
     let (start_s, end_s) = first.split_once('-')?;
