@@ -681,7 +681,10 @@ fn check_background_service(ctx: &AppContext, args: &DoctorArgs) -> CheckResult 
         match service::write_unit_file(&path, &new_content) {
             Ok(()) => {
                 let detail = match service::reload_unit_config() {
-                    Ok(()) => format!("service unit rewritten and reloaded for {}", current_exe.display()),
+                    Ok(()) => format!(
+                        "service unit rewritten and reloaded for {}",
+                        current_exe.display()
+                    ),
                     Err(err) => format!(
                         "service unit rewritten for {} (reload warning: {err:#})",
                         current_exe.display()

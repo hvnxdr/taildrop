@@ -238,10 +238,7 @@ fn status_json_stdout_is_pure_valid_json() {
     assert!(device_id.chars().all(|c| c.is_ascii_hexdigit()));
     assert_eq!(json["os"], current_os());
     assert_eq!(json["config_dir"], env.config_dir().display().to_string());
-    assert_eq!(
-        json["config_path"],
-        env.config_path().display().to_string()
-    );
+    assert_eq!(json["config_path"], env.config_path().display().to_string());
     assert_eq!(
         json["download_dir"],
         env.download_dir().display().to_string()
@@ -275,14 +272,16 @@ fn config_path_prints_config_file_path_from_flag() {
         .success()
         .stdout(predicate::str::contains(expected.clone()));
 
-    let stdout =
-        std::str::from_utf8(&assert.get_output().stdout).expect("stdout must be UTF-8");
+    let stdout = std::str::from_utf8(&assert.get_output().stdout).expect("stdout must be UTF-8");
     assert_eq!(
         stdout.lines().count(),
         1,
         "config path should print one line: {stdout:?}"
     );
-    assert_eq!(stdout.trim_end().rsplit('\t').next(), Some(expected.as_str()));
+    assert_eq!(
+        stdout.trim_end().rsplit('\t').next(),
+        Some(expected.as_str())
+    );
 }
 
 #[test]
@@ -297,11 +296,7 @@ fn config_set_get_list_unset_roundtrip() {
     let saved = taildrop_core::AppConfig::load(env.config_dir()).unwrap();
     assert_eq!(saved.port, Some(8443));
 
-    let assert = env
-        .cmd()
-        .args(["config", "get", "port"])
-        .assert()
-        .success();
+    let assert = env.cmd().args(["config", "get", "port"]).assert().success();
     let stdout = std::str::from_utf8(&assert.get_output().stdout).expect("stdout UTF-8");
     let fields = parse_kv(stdout);
     assert_eq!(fields.get("key").map(String::as_str), Some("port"));
@@ -368,9 +363,7 @@ fn config_set_dry_run_does_not_modify_config_file() {
     // Fresh directory: a dry-run must not create config.toml.
     let assert = env
         .cmd()
-        .args([
-            "config", "set", "port", "9999", "--dry-run", "--json",
-        ])
+        .args(["config", "set", "port", "9999", "--dry-run", "--json"])
         .assert()
         .success();
     let dry = json_stdout(assert.get_output());
@@ -770,11 +763,9 @@ async fn send_to_blocking_receiver_exits_with_code_4() {
 
     // The sender CLI node loads its identity from its config dir. Pre-create it so
     // the receiver's trust store can block that exact device id.
-    let sender_identity = DeviceIdentity::load_or_create(
-        sender_env.config_dir(),
-        Some("blocked-sender".to_string()),
-    )
-    .unwrap();
+    let sender_identity =
+        DeviceIdentity::load_or_create(sender_env.config_dir(), Some("blocked-sender".to_string()))
+            .unwrap();
     let mut trust = TrustStore::load_or_create(receiver_env.config_dir()).unwrap();
     trust
         .set_peer(TrustedPeer {
@@ -845,8 +836,9 @@ fn service_install_dry_run_json_reports_unit_without_writing_real_unit() {
     assert_eq!(json["enabled"].as_bool(), Some(false));
     assert_eq!(json["started"].as_bool(), Some(false));
     assert!(
-        json["platform"].as_str().is_some_and(|p| p == "systemd"
-            || p == "launchd"),
+        json["platform"]
+            .as_str()
+            .is_some_and(|p| p == "systemd" || p == "launchd"),
         "unexpected platform: {}",
         json["platform"]
     );
@@ -861,11 +853,7 @@ fn service_install_dry_run_json_reports_unit_without_writing_real_unit() {
         "unit content missing --port 8443: {content:?}"
     );
 
-    let unit_path = PathBuf::from(
-        json["unit_path"]
-            .as_str()
-            .expect("unit_path string"),
-    );
+    let unit_path = PathBuf::from(json["unit_path"].as_str().expect("unit_path string"));
     assert_eq!(json["path"], json["unit_path"]);
     assert!(
         unit_path.starts_with(home.path()),
@@ -1280,7 +1268,9 @@ fn pair_json_reports_port_device_id_and_address() {
         addr.ends_with(":7444"),
         "pair addr should end with :7444, got {addr:?}"
     );
-    let parsed: SocketAddr = addr.parse().expect("pair addr must be a valid socket address");
+    let parsed: SocketAddr = addr
+        .parse()
+        .expect("pair addr must be a valid socket address");
     assert_eq!(parsed.port(), 7444);
     assert_eq!(json["os"], current_os());
     assert!(
@@ -1304,8 +1294,7 @@ fn pair_plain_piped_stdout_is_single_address_line() {
         .success()
         .stderr(predicate::str::is_empty());
 
-    let stdout =
-        std::str::from_utf8(&assert.get_output().stdout).expect("stdout must be UTF-8");
+    let stdout = std::str::from_utf8(&assert.get_output().stdout).expect("stdout must be UTF-8");
     assert!(
         stdout.ends_with('\n'),
         "piped pair stdout should end with newline: {stdout:?}"
@@ -1321,7 +1310,9 @@ fn pair_plain_piped_stdout_is_single_address_line() {
         addr.ends_with(":7444"),
         "piped pair address should end with :7444, got {addr:?}"
     );
-    let parsed: SocketAddr = addr.parse().expect("piped pair output must be a socket address");
+    let parsed: SocketAddr = addr
+        .parse()
+        .expect("piped pair output must be a socket address");
     assert_eq!(parsed.port(), 7444);
 }
 
@@ -1338,8 +1329,7 @@ fn pair_table_renders_unicode_qr_and_address() {
         .success()
         .stderr(predicate::str::is_empty());
 
-    let stdout =
-        std::str::from_utf8(&assert.get_output().stdout).expect("stdout must be UTF-8");
+    let stdout = std::str::from_utf8(&assert.get_output().stdout).expect("stdout must be UTF-8");
     assert!(
         stdout.contains("Address"),
         "table pair output missing Address: {stdout:?}"
@@ -1349,9 +1339,7 @@ fn pair_table_renders_unicode_qr_and_address() {
         "table pair output missing :7444: {stdout:?}"
     );
     assert!(
-        stdout
-            .chars()
-            .any(|c| matches!(c, '▀' | '▄' | '█')),
+        stdout.chars().any(|c| matches!(c, '▀' | '▄' | '█')),
         "table pair output missing Unicode QR block characters: {stdout:?}"
     );
 }
@@ -1364,20 +1352,12 @@ fn pair_table_no_qr_prints_address_without_qr_blocks() {
         .env("TAILDROP_LOCAL_IP", "100.64.1.42")
         .arg("--config-dir")
         .arg(env.config_dir())
-        .args([
-            "pair",
-            "--port",
-            "7444",
-            "--format",
-            "table",
-            "--no-qr",
-        ])
+        .args(["pair", "--port", "7444", "--format", "table", "--no-qr"])
         .assert()
         .success()
         .stderr(predicate::str::is_empty());
 
-    let stdout =
-        std::str::from_utf8(&assert.get_output().stdout).expect("stdout must be UTF-8");
+    let stdout = std::str::from_utf8(&assert.get_output().stdout).expect("stdout must be UTF-8");
     assert!(
         stdout.contains("Address"),
         "pair --no-qr output missing Address: {stdout:?}"
@@ -1435,8 +1415,8 @@ fn isolated_child_command(env: &TestEnv) -> tokio::process::Command {
 }
 
 fn free_local_port() -> u16 {
-    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("bind ephemeral local port");
+    let listener =
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ephemeral local port");
     listener.local_addr().expect("local addr").port()
 }
 
@@ -1496,10 +1476,7 @@ async fn daemon_control_socket_status_inbox_and_history_end_to_end() {
     let status = json_stdout(assert.get_output());
     assert_eq!(status["daemon_running"].as_bool(), Some(true));
     assert_eq!(status["pending_inbox"].as_u64(), Some(0));
-    assert_eq!(
-        status["daemon_addr"],
-        receiver.listen_addr.to_string()
-    );
+    assert_eq!(status["daemon_addr"], receiver.listen_addr.to_string());
 
     // Send a text offer from a second node; it stays pending because auto-accept is off.
     let sender_env = TestEnv::new();

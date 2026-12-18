@@ -34,9 +34,6 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-22.04
-    # Advisory until the existing fmt and clippy findings on main are fixed.
-    # Remove continue-on-error once `cargo fmt --check` and clippy pass.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux build dependencies

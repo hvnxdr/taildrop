@@ -15,7 +15,7 @@ pub async fn run(ctx: &AppContext, args: HistoryArgs) -> CliResult<()> {
     let records = client
         .list_history(Some(args.limit))
         .await
-        .map_err(|err| CliError::general(err))?;
+        .map_err(CliError::general)?;
     let values = serialize_items(&records)?;
 
     if ctx.output.is_json() {
@@ -55,10 +55,10 @@ fn item_direction(value: &Value) -> String {
 }
 
 fn item_status(value: &Value) -> String {
-    if let Some(status) = value.get("status") {
-        if !status.is_null() {
-            return render_status(status);
-        }
+    if let Some(status) = value.get("status")
+        && !status.is_null()
+    {
+        return render_status(status);
     }
     if let Some(status) = item_field_str(value, &["status", "state"]) {
         return status;

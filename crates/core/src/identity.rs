@@ -54,8 +54,7 @@ impl DeviceIdentity {
             secret_key_b64: B64.encode(signing_key.to_bytes()),
         };
         let json = serde_json::to_string_pretty(&stored)?;
-        fs::write(&path, json)
-            .with_context(|| format!("failed to write {}", path.display()))?;
+        fs::write(&path, json).with_context(|| format!("failed to write {}", path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

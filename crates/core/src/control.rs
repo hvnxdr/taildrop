@@ -49,10 +49,10 @@ async fn read_capped_line<R: tokio::io::AsyncBufRead + Unpin>(
 use tracing::warn;
 
 pub fn default_control_socket_path(config_dir: &Path) -> PathBuf {
-    if let Some(socket) = std::env::var_os("TAILDROP_SOCKET") {
-        if !socket.is_empty() {
-            return PathBuf::from(socket);
-        }
+    if let Some(socket) = std::env::var_os("TAILDROP_SOCKET")
+        && !socket.is_empty()
+    {
+        return PathBuf::from(socket);
     }
     config_dir.join("control.sock")
 }
@@ -72,26 +72,38 @@ pub struct DaemonStatus {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlEvent {
-    PeersUpdated { count: usize },
-    OfferReceived { offer: OfferRequest },
-    OfferAutoAccepted { offer: OfferRequest },
-    OfferStatusChanged { offer_id: Uuid, status: OfferStatus },
+    PeersUpdated {
+        count: usize,
+    },
+    OfferReceived {
+        offer: OfferRequest,
+    },
+    OfferAutoAccepted {
+        offer: OfferRequest,
+    },
+    OfferStatusChanged {
+        offer_id: Uuid,
+        status: OfferStatus,
+    },
     TransferProgress(TransferProgress),
     TransferCompleted {
         offer_id: Uuid,
         saved_paths: Vec<PathBuf>,
     },
-    TransferFailed { offer_id: Uuid, error: String },
+    TransferFailed {
+        offer_id: Uuid,
+        error: String,
+    },
     OutgoingTransferProgress(TransferProgress),
-    OutgoingTransferCompleted { offer_id: Uuid },
+    OutgoingTransferCompleted {
+        offer_id: Uuid,
+    },
 }
 
 impl From<DropEvent> for ControlEvent {
     fn from(event: DropEvent) -> Self {
         match event {
-            DropEvent::PeersUpdated(peers) => ControlEvent::PeersUpdated {
-                count: peers.len(),
-            },
+            DropEvent::PeersUpdated(peers) => ControlEvent::PeersUpdated { count: peers.len() },
             DropEvent::OfferReceived(offer) => ControlEvent::OfferReceived { offer },
             DropEvent::OfferAutoAccepted(offer) => ControlEvent::OfferAutoAccepted { offer },
             DropEvent::OfferStatusChanged { offer_id, status } => {
@@ -167,7 +179,8 @@ impl Drop for ControlServerHandle {
         self.abort_handle.abort();
         #[cfg(unix)]
         {
-            let should_remove = match (self.socket_id, std::fs::symlink_metadata(&self.socket_path)) {
+            let should_remove = match (self.socket_id, std::fs::symlink_metadata(&self.socket_path))
+            {
                 (Some((dev, ino)), Ok(meta)) => meta.dev() == dev && meta.ino() == ino,
                 (None, _) => true,
                 (_, Err(_)) => false,
@@ -188,14 +201,15 @@ pub async fn start_control_server(
     node: TaildropNode,
     socket_path: PathBuf,
 ) -> Result<ControlServerHandle> {
-    if let Some(parent) = socket_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .with_context(|| {
-                    format!("failed to create control socket directory {}", parent.display())
-                })?;
-        }
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent).await.with_context(|| {
+            format!(
+                "failed to create control socket directory {}",
+                parent.display()
+            )
+        })?;
     }
 
     if std::fs::symlink_metadata(&socket_path).is_ok() {
@@ -219,12 +233,8 @@ pub async fn start_control_server(
         }
     }
 
-    let listener = tokio::net::UnixListener::bind(&socket_path).with_context(|| {
-        format!(
-            "failed to bind control socket {}",
-            socket_path.display()
-        )
-    })?;
+    let listener = tokio::net::UnixListener::bind(&socket_path)
+        .with_context(|| format!("failed to bind control socket {}", socket_path.display()))?;
     if let Err(err) = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
     {
         let _ = std::fs::remove_file(&socket_path);
@@ -301,7 +311,10 @@ async fn handle_control_connection(node: TaildropNode, stream: UnixStream) {
                 let response = ControlResponse::Err {
                     error: format!("invalid control request: {err}"),
                 };
-                if write_control_response(&mut writer, &response).await.is_err() {
+                if write_control_response(&mut writer, &response)
+                    .await
+                    .is_err()
+                {
                     break;
                 }
                 continue;
@@ -313,7 +326,10 @@ async fn handle_control_connection(node: TaildropNode, stream: UnixStream) {
             let subscribed = ControlResponse::Ok {
                 data: json!({ "subscribed": true }),
             };
-            if write_control_response(&mut writer, &subscribed).await.is_err() {
+            if write_control_response(&mut writer, &subscribed)
+                .await
+                .is_err()
+            {
                 break;
             }
             loop {
@@ -337,7 +353,10 @@ async fn handle_control_connection(node: TaildropNode, stream: UnixStream) {
                 error: format!("{err:#}"),
             },
         };
-        if write_control_response(&mut writer, &response).await.is_err() {
+        if write_control_response(&mut writer, &response)
+            .await
+            .is_err()
+        {
             break;
         }
     }
@@ -435,7 +454,10 @@ impl ControlClient {
         })
     }
 
-    async fn request<T: serde::de::DeserializeOwned>(&mut self, request: ControlRequest) -> Result<T> {
+    async fn request<T: serde::de::DeserializeOwned>(
+        &mut self,
+        request: ControlRequest,
+    ) -> Result<T> {
         let mut line = serde_json::to_string(&request)?;
         line.push('\n');
         self.writer.write_all(line.as_bytes()).await?;
@@ -460,7 +482,8 @@ impl ControlClient {
     }
 
     pub async fn list_peers(&mut self, port: u16, refresh: bool) -> Result<Vec<PeerStatus>> {
-        self.request(ControlRequest::ListPeers { port, refresh }).await
+        self.request(ControlRequest::ListPeers { port, refresh })
+            .await
     }
 
     pub async fn list_inbox(&mut self) -> Result<Vec<OfferRequest>> {
@@ -468,12 +491,16 @@ impl ControlClient {
     }
 
     pub async fn accept_offer(&mut self, offer_id: Uuid) -> Result<()> {
-        let _: Value = self.request(ControlRequest::AcceptOffer { offer_id }).await?;
+        let _: Value = self
+            .request(ControlRequest::AcceptOffer { offer_id })
+            .await?;
         Ok(())
     }
 
     pub async fn reject_offer(&mut self, offer_id: Uuid) -> Result<()> {
-        let _: Value = self.request(ControlRequest::RejectOffer { offer_id }).await?;
+        let _: Value = self
+            .request(ControlRequest::RejectOffer { offer_id })
+            .await?;
         Ok(())
     }
 

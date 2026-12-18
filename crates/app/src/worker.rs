@@ -218,12 +218,7 @@ fn spawn_records_sync(node: &TaildropNode, app: &UiSlot) {
     });
 }
 
-fn start_refresh(
-    node: &TaildropNode,
-    app: &UiSlot,
-    port: u16,
-    in_flight: &Arc<AtomicBool>,
-) {
+fn start_refresh(node: &TaildropNode, app: &UiSlot, port: u16, in_flight: &Arc<AtomicBool>) {
     if in_flight.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -322,7 +317,8 @@ fn handle_command(
         Command::StageSharedFiles { id, files } => {
             let app = app.clone();
             tokio::spawn(async move {
-                let staged = tokio::task::spawn_blocking(move || stage_shared_files(id, &files)).await;
+                let staged =
+                    tokio::task::spawn_blocking(move || stage_shared_files(id, &files)).await;
                 match staged {
                     Ok(Ok((paths, summary))) => {
                         app.update(move |s, tx| {
@@ -397,10 +393,9 @@ fn handle_command(
             let node = node.clone();
             let app = app.clone();
             tokio::spawn(async move {
-                let staged = tokio::task::spawn_blocking(move || {
-                    stage_shared_files(Uuid::new_v4(), &files)
-                })
-                .await;
+                let staged =
+                    tokio::task::spawn_blocking(move || stage_shared_files(Uuid::new_v4(), &files))
+                        .await;
                 let paths = match staged {
                     Ok(Ok((paths, _summary))) if !paths.is_empty() => paths,
                     Ok(Ok(_)) => return,
@@ -448,7 +443,8 @@ fn handle_command(
                 let (what, result) = match payload {
                     QuickPayload::Link { url, title } => (
                         "link",
-                        node.send_link(peer_addr, peer_name.clone(), url, title).await,
+                        node.send_link(peer_addr, peer_name.clone(), url, title)
+                            .await,
                     ),
                     QuickPayload::Text(text) => (
                         "message",
@@ -564,9 +560,8 @@ fn spawn_update_check(app: &UiSlot, manual: bool) {
                     tx.instant();
                     s.checking_updates = false;
                     if manual {
-                        s.notice = Some(Notice::error(format!(
-                            "Couldn't check for updates: {err}"
-                        )));
+                        s.notice =
+                            Some(Notice::error(format!("Couldn't check for updates: {err}")));
                     }
                 });
             }
@@ -752,6 +747,12 @@ fn summarize_paths(paths: &[std::path::PathBuf]) -> String {
     match names.len() {
         0 => String::new(),
         1..=3 => names.join(", "),
-        _ => format!("{}, {}, {} and {} more", names[0], names[1], names[2], names.len() - 3),
+        _ => format!(
+            "{}, {}, {} and {} more",
+            names[0],
+            names[1],
+            names[2],
+            names.len() - 3
+        ),
     }
 }

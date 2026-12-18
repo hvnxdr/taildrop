@@ -16,7 +16,7 @@ mod props;
 pub const DEFAULT_PORT: u16 = 7331;
 pub const PROTOCOL_VERSION: &str = "1";
 
-pub use config::{AppConfig, CliConfig, ConfigEntry, CONFIG_KEYS};
+pub use config::{AppConfig, CONFIG_KEYS, CliConfig, ConfigEntry};
 pub use identity::{DeviceIdentity, TrustPolicy, TrustStore, TrustedPeer};
 pub use known_peers::KnownPeersStore;
 pub use node::{DropDirection, DropRecord, DropStatus, NodeConfig, TaildropNode};
