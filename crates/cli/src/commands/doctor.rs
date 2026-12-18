@@ -186,7 +186,6 @@ fn check_config_dir_identity(ctx: &AppContext, args: &DoctorArgs) -> CheckResult
         };
     }
 
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         match fs::metadata(&identity_path) {
@@ -258,21 +257,6 @@ fn check_config_dir_identity(ctx: &AppContext, args: &DoctorArgs) -> CheckResult
                 fixed: false,
                 hint: None,
             },
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        CheckResult {
-            id,
-            name,
-            status: "pass",
-            detail: format!(
-                "identity.json present at {} (permission check unsupported on this OS)",
-                identity_path.display()
-            ),
-            fixable: false,
-            fixed: false,
-            hint: None,
         }
     }
 }

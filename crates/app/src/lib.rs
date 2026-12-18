@@ -1,6 +1,9 @@
-//! Taildrop app: a native AirDrop / Quick Share-style window for desktop and Android.
+//! Taildrop app: a native AirDrop / Quick Share-style window for Linux and Android.
 
 #![forbid(unsafe_code)]
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+compile_error!("the Taildrop app supports Linux and Android only");
 
 mod backend;
 mod open_file;

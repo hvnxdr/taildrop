@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -21,7 +20,6 @@ use taildrop_core::{
     DeviceIdentity, DropEvent, NodeConfig, OfferStatus, TaildropNode, TrustPolicy, TrustStore,
     TrustedPeer,
 };
-#[cfg(unix)]
 use taildrop_core::{DropStatus, control::start_control_server};
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -836,9 +834,7 @@ fn service_install_dry_run_json_reports_unit_without_writing_real_unit() {
     assert_eq!(json["enabled"].as_bool(), Some(false));
     assert_eq!(json["started"].as_bool(), Some(false));
     assert!(
-        json["platform"]
-            .as_str()
-            .is_some_and(|p| p == "systemd" || p == "launchd"),
+        json["platform"].as_str().is_some_and(|p| p == "systemd"),
         "unexpected platform: {}",
         json["platform"]
     );
@@ -905,8 +901,6 @@ fn service_status_json_is_clean_json_without_stdout_logs() {
     let unit_path = Path::new(json["unit_path"].as_str().expect("unit_path string"));
     assert!(unit_path.starts_with(home.path()));
 }
-
-#[cfg(unix)]
 fn file_mode(path: &Path) -> u32 {
     fs::metadata(path)
         .expect("read file metadata")
@@ -967,7 +961,6 @@ fn doctor_fix_repairs_identity_permissions_and_download_dir() {
     DeviceIdentity::load_or_create(env.config_dir(), Some("doctor-test".to_string()))
         .expect("create identity.json");
     let identity_path = env.config_dir().join("identity.json");
-    #[cfg(unix)]
     {
         fs::set_permissions(&identity_path, fs::Permissions::from_mode(0o644))
             .expect("chmod identity.json to 0644");
@@ -992,7 +985,6 @@ fn doctor_fix_repairs_identity_permissions_and_download_dir() {
     let plain = run_doctor(&["doctor", "--json"]);
     let plain_checks = doctor_checks(&plain);
     let plain_config_dir = doctor_check(&plain_checks, "config_dir_identity");
-    #[cfg(unix)]
     assert_eq!(plain_config_dir["status"], "warn");
     let plain_config_file = doctor_check(&plain_checks, "config_file");
     assert_eq!(plain_config_file["status"], "pass");
@@ -1000,7 +992,6 @@ fn doctor_fix_repairs_identity_permissions_and_download_dir() {
     assert_eq!(plain_download["status"], "warn");
     assert_eq!(plain_download["fixable"].as_bool(), Some(true));
     assert_eq!(plain_download["fixed"].as_bool(), Some(false));
-    #[cfg(unix)]
     assert_eq!(file_mode(&identity_path), 0o644);
     assert!(!missing_download.exists());
 
@@ -1008,7 +999,6 @@ fn doctor_fix_repairs_identity_permissions_and_download_dir() {
     let dry = run_doctor(&["doctor", "--fix", "--dry-run", "--json"]);
     let dry_checks = doctor_checks(&dry);
     let dry_identity = doctor_check(&dry_checks, "config_dir_identity");
-    #[cfg(unix)]
     {
         assert_eq!(dry_identity["status"], "warn");
         assert_eq!(dry_identity["fixable"].as_bool(), Some(true));
@@ -1020,7 +1010,6 @@ fn doctor_fix_repairs_identity_permissions_and_download_dir() {
     assert_eq!(dry_download["status"], "warn");
     assert_eq!(dry_download["fixable"].as_bool(), Some(true));
     assert_eq!(dry_download["fixed"].as_bool(), Some(false));
-    #[cfg(unix)]
     assert_eq!(
         file_mode(&identity_path),
         0o644,
@@ -1039,7 +1028,6 @@ fn doctor_fix_repairs_identity_permissions_and_download_dir() {
     let fixed_download = doctor_check(&fixed_checks, "download_dir");
 
     assert_eq!(fixed_config_file["status"], "pass");
-    #[cfg(unix)]
     {
         assert_eq!(fixed_identity["status"], "pass");
         assert_eq!(fixed_identity["fixed"].as_bool(), Some(true));
@@ -1049,8 +1037,6 @@ fn doctor_fix_repairs_identity_permissions_and_download_dir() {
             "doctor --fix must chmod identity.json to 0600"
         );
     }
-    #[cfg(not(unix))]
-    assert_eq!(fixed_identity["status"], "pass");
 
     assert_eq!(fixed_download["status"], "pass");
     assert_eq!(fixed_download["fixed"].as_bool(), Some(true));
@@ -1436,8 +1422,6 @@ async fn wait_for_tcp_listener(addr: SocketAddr) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
-
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_control_socket_status_inbox_and_history_end_to_end() {
     let receiver_env = TestEnv::new();
@@ -1854,7 +1838,6 @@ fn app_dry_run_json_reports_command_without_spawning() {
     let fake_bin_dir = tempfile::tempdir().expect("create fake bin tempdir");
     let fake_app = fake_bin_dir.path().join("taildrop-app");
     fs::write(&fake_app, b"#!/bin/sh\nexit 0\n").expect("write fake taildrop-app");
-    #[cfg(unix)]
     fs::set_permissions(&fake_app, fs::Permissions::from_mode(0o755))
         .expect("chmod fake taildrop-app");
 
