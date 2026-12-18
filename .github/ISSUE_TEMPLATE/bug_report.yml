@@ -38,8 +38,6 @@ body:
       multiple: true
       options:
         - Linux
-        - macOS
-        - Windows
         - Android
     validations:
       required: true

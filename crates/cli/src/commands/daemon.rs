@@ -109,7 +109,6 @@ pub async fn run(ctx: &AppContext, args: DaemonArgs) -> CliResult<()> {
 
     let mut rx = node.subscribe();
     let shutdown_signal = async {
-        #[cfg(unix)]
         {
             let mut sigterm =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -123,10 +122,6 @@ pub async fn run(ctx: &AppContext, args: DaemonArgs) -> CliResult<()> {
                     }
                 } => {}
             }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
         }
     };
     tokio::pin!(shutdown_signal);

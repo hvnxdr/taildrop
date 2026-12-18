@@ -107,18 +107,15 @@ pub(crate) async fn connect(
 }
 
 /// Whether `taildrop service install` has put a user service in place. Mirrors the CLI's
-/// unit paths.
+/// unit path.
 #[cfg(daemon_backend)]
 fn service_unit_installed() -> bool {
     let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
         return false;
     };
-    let home = PathBuf::from(home);
-    #[cfg(target_os = "macos")]
-    let unit = home.join("Library/LaunchAgents/dev.hvnxdr.taildrop.plist");
-    #[cfg(not(target_os = "macos"))]
-    let unit = home.join(".config/systemd/user/taildrop.service");
-    unit.exists()
+    PathBuf::from(home)
+        .join(".config/systemd/user/taildrop.service")
+        .exists()
 }
 
 #[cfg(daemon_backend)]

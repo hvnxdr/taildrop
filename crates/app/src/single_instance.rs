@@ -63,11 +63,7 @@ pub(crate) enum Claim {
     Forwarded,
 }
 
-#[cfg(unix)]
 pub(crate) struct Primary(Option<(std::os::unix::net::UnixListener, PathBuf)>);
-
-#[cfg(not(unix))]
-pub(crate) struct Primary;
 
 /// Per-user socket, keyed to the config dir so a `TAILDROP_CONFIG_DIR` profile is its own
 /// instance. The runtime dir keeps the path short (Unix socket paths are capped near 100 bytes).
@@ -80,7 +76,6 @@ fn socket_path() -> PathBuf {
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn claim(launch: &Launch) -> Claim {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
@@ -120,7 +115,6 @@ pub(crate) fn claim(launch: &Launch) -> Claim {
 
 /// After an in-app update the old process spawns us and then exits: wait for it to let go
 /// of the socket instead of handing our launch back to it.
-#[cfg(unix)]
 fn wait_for_previous_instance(path: &std::path::Path) {
     use std::time::{Duration, Instant};
 
@@ -130,14 +124,8 @@ fn wait_for_previous_instance(path: &std::path::Path) {
     }
 }
 
-#[cfg(not(unix))]
-pub(crate) fn claim(_launch: &Launch) -> Claim {
-    Claim::Primary(Primary)
-}
-
 impl Primary {
     /// Serve later launches on a background thread, calling `on_launch` for each.
-    #[cfg(unix)]
     pub fn serve(self, on_launch: impl Fn(Launch) + Send + 'static) {
         use std::io::Read;
 
@@ -161,9 +149,6 @@ impl Primary {
             tracing::warn!("couldn't serve later launches: {err}");
         }
     }
-
-    #[cfg(not(unix))]
-    pub fn serve(self, _on_launch: impl Fn(Launch) + Send + 'static) {}
 }
 
 #[cfg(test)]

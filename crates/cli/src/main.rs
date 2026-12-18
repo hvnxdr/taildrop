@@ -1,5 +1,8 @@
 //! Taildrop CLI entry point.
 
+#[cfg(not(target_os = "linux"))]
+compile_error!("the Taildrop CLI supports Linux only");
+
 mod cli;
 mod commands;
 mod exit;
