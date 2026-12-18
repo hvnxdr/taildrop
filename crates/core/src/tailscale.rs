@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::Path;
 
@@ -44,7 +44,8 @@ struct RawStatus {
     #[serde(rename = "Self")]
     self_node: Option<RawNode>,
     #[serde(default)]
-    peer: HashMap<String, RawNode>,
+    /// Ordered by key, so peers that tie in the sort below keep the same order every time.
+    peer: BTreeMap<String, RawNode>,
 }
 
 #[derive(Deserialize)]
@@ -166,7 +167,7 @@ async fn query_cli_status() -> Result<TailscaleStatus> {
     parse_status_json(&output.stdout)
 }
 
-fn extract_http_body(raw: &[u8]) -> Result<&[u8]> {
+pub(crate) fn extract_http_body(raw: &[u8]) -> Result<&[u8]> {
     let sep = b"\r\n\r\n";
     let pos = raw
         .windows(sep.len())

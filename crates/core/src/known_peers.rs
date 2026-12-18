@@ -51,7 +51,8 @@ impl KnownPeersStore {
     }
 
     /// Add or refresh `peers` (matched by address), keeping every other cached device.
-    /// Writes to disk only when something changed.
+    /// A device just heard from moves to the newest end, so the cap evicts the devices heard
+    /// from longest ago. Writes to disk only when something changed.
     pub fn remember(&mut self, peers: impl IntoIterator<Item = GossipPeer>) -> Result<()> {
         let mut changed = false;
         for peer in peers {
@@ -60,9 +61,10 @@ impl KnownPeersStore {
                 ..peer
             };
             match self.peers.iter().position(|known| known.addr == peer.addr) {
-                Some(i) if self.peers[i] == peer => {}
+                Some(i) if i + 1 == self.peers.len() && self.peers[i] == peer => {}
                 Some(i) => {
-                    self.peers[i] = peer;
+                    self.peers.remove(i);
+                    self.peers.push(peer);
                     changed = true;
                 }
                 None => {
@@ -117,7 +119,7 @@ mod tests {
     }
 
     #[test]
-    fn refreshes_an_entry_by_address_and_keeps_the_rest() {
+    fn refreshes_an_entry_by_address_and_moves_it_to_the_newest_end() {
         let tmp = tempfile::tempdir().unwrap();
         let mut store = KnownPeersStore::load_or_create(tmp.path()).unwrap();
         store
@@ -132,7 +134,7 @@ mod tests {
 
         let list = KnownPeersStore::load_or_create(tmp.path()).unwrap().list();
         let names: Vec<_> = list.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, ["work-laptop", "server"]);
+        assert_eq!(names, ["server", "work-laptop"]);
     }
 
     #[test]

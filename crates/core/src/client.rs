@@ -197,7 +197,7 @@ async fn pull_single_file(
         }
     }
 
-    let final_path = unique_dest_path(download_dir, &safe_name);
+    let final_path = claim_dest_path(download_dir, &safe_name).await?;
     fs::rename(&part_path, &final_path).await?;
     Ok(final_path)
 }
@@ -237,22 +237,29 @@ pub fn sanitize_filename(name: &str) -> String {
     }
 }
 
-fn unique_dest_path(dir: &Path, filename: &str) -> PathBuf {
-    let candidate = dir.join(filename);
-    if !candidate.exists() {
-        return candidate;
-    }
+/// Reserves a free destination for `filename` in `dir` (`name.ext`, then `name (1).ext`, …) by
+/// creating it empty with `create_new`, so two transfers finishing together can never pick the
+/// same path: the caller then renames its finished download onto the reservation.
+pub(crate) async fn claim_dest_path(dir: &Path, filename: &str) -> Result<PathBuf> {
     let path = Path::new(filename);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
     let ext = path.extension().and_then(|s| s.to_str());
-    for i in 1..10_000 {
-        let next = match ext {
+    let candidates = std::iter::once(dir.join(filename))
+        .chain((1..10_000).map(|i| match ext {
             Some(e) => dir.join(format!("{stem} ({i}).{e}")),
             None => dir.join(format!("{stem} ({i})")),
-        };
-        if !next.exists() {
-            return next;
+        }))
+        .chain(std::iter::once(
+            dir.join(format!("{}-{}", uuid::Uuid::new_v4(), filename)),
+        ));
+    for candidate in candidates {
+        match OpenOptions::new().write(true).create_new(true).open(&candidate).await {
+            Ok(_) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to create {}", candidate.display()));
+            }
         }
     }
-    dir.join(format!("{}-{}", uuid::Uuid::new_v4(), filename))
+    Err(anyhow!("no free file name for {filename} in {}", dir.display()))
 }

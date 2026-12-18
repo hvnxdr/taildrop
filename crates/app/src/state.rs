@@ -1,6 +1,5 @@
 //! UI state, background commands, drop-event reduction and the headless demo scene.
 
-use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -254,24 +253,46 @@ pub(crate) fn set_peers(
     reconcile_selection(s);
 }
 
-/// Add any canonical records the UI missed (for example while an outgoing send was in flight),
-/// without overwriting fresher event-driven state already in `s.records`.
+/// Add any canonical records the UI missed (for example while an outgoing send was in flight,
+/// or events dropped when the event stream lagged), and move a known record forward to the
+/// node's status when the UI's copy is behind. A record never moves backward, so a snapshot
+/// taken before fresher events arrived can't undo them.
 pub(crate) fn merge_records(s: &mut State, snapshot: Vec<DropRecord>) {
     if snapshot.is_empty() {
         return;
     }
-    let known: HashSet<Uuid> = s.records.iter().map(|record| record.offer_id).collect();
-    let mut changed = false;
+    let mut added = false;
     for record in snapshot {
-        if !known.contains(&record.offer_id) {
-            s.records.push(record);
-            changed = true;
+        match s.records.iter_mut().find(|known| known.offer_id == record.offer_id) {
+            Some(known) => {
+                if is_ahead(&record.status, &known.status) {
+                    known.status = record.status;
+                    known.saved_paths = record.saved_paths;
+                }
+            }
+            None => {
+                s.records.push(record);
+                added = true;
+            }
         }
     }
-    if changed {
+    if added {
         s.records
             .sort_by(|a, b| b.timestamp_unix.cmp(&a.timestamp_unix));
     }
+}
+
+/// Whether status `a` comes later in an offer's lifecycle than `b`: pending, then transferring
+/// (by bytes), then a final status. Final statuses never change.
+fn is_ahead(a: &DropStatus, b: &DropStatus) -> bool {
+    fn stage(status: &DropStatus) -> (u8, u64) {
+        match status {
+            DropStatus::PendingApproval => (0, 0),
+            DropStatus::Transferring { transferred, .. } => (1, *transferred),
+            DropStatus::Completed | DropStatus::Rejected | DropStatus::Failed(_) => (2, 0),
+        }
+    }
+    stage(a) > stage(b)
 }
 
 fn insert_incoming(s: &mut State, offer: &OfferRequest, status: DropStatus) {

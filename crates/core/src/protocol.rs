@@ -218,7 +218,8 @@ pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut size = bytes as f64;
     let mut unit = 0;
-    while size >= 1024.0 && unit < UNITS.len() - 1 {
+    // 1023.95 rounds to "1024.0" at one decimal, so it already belongs to the next unit.
+    while size >= 1023.95 && unit < UNITS.len() - 1 {
         size /= 1024.0;
         unit += 1;
     }
