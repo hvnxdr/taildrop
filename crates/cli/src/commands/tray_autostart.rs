@@ -119,6 +119,21 @@ pub fn install(dry_run: bool, disabled: bool) -> Result<TrayOutcome> {
     Ok(outcome)
 }
 
+/// After an update: start the tray again if its autostart entry is installed and no app is
+/// running, so updating doesn't leave the service without its icon. Returns whether it started.
+pub fn start_if_enabled() -> Result<bool> {
+    let Some(path) = autostart_path().filter(|path| path.exists()) else {
+        return Ok(false);
+    };
+    let Some(app) = locate_app_binary() else {
+        return Ok(false);
+    };
+    if app_running() != Some(false) {
+        return Ok(false);
+    }
+    launch_now(&app, &path)
+}
+
 /// Remove the tray autostart entry. Returns whether one was there.
 pub fn uninstall(dry_run: bool) -> Result<bool> {
     let Some(path) = autostart_path() else {
