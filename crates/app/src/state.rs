@@ -165,6 +165,9 @@ pub(crate) struct State {
     pub(crate) pending_share: Option<PendingShare>,
     pub(crate) drop_hover: bool,
     pub(crate) notice: Option<Notice>,
+    /// Status events for offers not in `records` yet: their arrival was lost when the event
+    /// stream lagged. Applied when a resync brings the offer in (see `merge_records`).
+    pub(crate) unmatched_events: Vec<DropEvent>,
 }
 
 pub(crate) fn current_app_version() -> String {
@@ -202,6 +205,7 @@ pub(crate) fn init() -> State {
         pending_share: None,
         drop_hover: false,
         notice: None,
+        unmatched_events: Vec::new(),
     }
 }
 
@@ -271,6 +275,17 @@ pub(crate) fn merge_records(s: &mut State, snapshot: Vec<DropRecord>) {
                 }
             }
             None => {
+                let mut record = record;
+                let id = record.offer_id;
+                // Events the UI already received for this offer may be newer than the snapshot.
+                for event in s.unmatched_events.iter().filter(|e| event_offer_id(e) == Some(id)) {
+                    let mut next = record.clone();
+                    update_record(&mut next, event);
+                    if is_ahead(&next.status, &record.status) {
+                        record = next;
+                    }
+                }
+                s.unmatched_events.retain(|e| event_offer_id(e) != Some(id));
                 s.records.push(record);
                 added = true;
             }
@@ -316,6 +331,9 @@ fn insert_incoming(s: &mut State, offer: &OfferRequest, status: DropStatus) {
     );
 }
 
+/// Most status events kept for offers the UI hasn't seen yet.
+const MAX_UNMATCHED_EVENTS: usize = 64;
+
 /// Mirror the node's record updates in the UI from the broadcast event stream.
 pub(crate) fn apply_drop_event(s: &mut State, event: &DropEvent) {
     match event {
@@ -330,61 +348,68 @@ pub(crate) fn apply_drop_event(s: &mut State, event: &DropEvent) {
             };
             insert_incoming(s, offer, status);
         }
-        DropEvent::OfferStatusChanged { offer_id, status } => {
-            if let Some(record) = s
-                .records
-                .iter_mut()
-                .find(|record| record.offer_id == *offer_id)
-            {
-                record.status = match status {
-                    OfferStatus::Accepted => match &record.payload {
-                        OfferPayload::Files { files } => DropStatus::Transferring {
-                            transferred: 0,
-                            total: files.iter().map(|file| file.size).sum(),
-                        },
-                        _ => DropStatus::Completed,
-                    },
-                    OfferStatus::Pending => DropStatus::PendingApproval,
-                    OfferStatus::Rejected => DropStatus::Rejected,
-                };
+        DropEvent::PeersUpdated(_) => {}
+        _ => {
+            if let DropEvent::TransferFailed { error, .. } = event {
+                s.notice = Some(Notice::error(format!("Transfer failed: {error}")));
             }
+            let id = event_offer_id(event);
+            match s.records.iter_mut().find(|record| Some(record.offer_id) == id) {
+                Some(record) => update_record(record, event),
+                None => {
+                    if s.unmatched_events.len() >= MAX_UNMATCHED_EVENTS {
+                        s.unmatched_events.remove(0);
+                    }
+                    s.unmatched_events.push(event.clone());
+                }
+            }
+        }
+    }
+}
+
+/// The offer a status event is about; `None` for events that create records or aren't about one.
+fn event_offer_id(event: &DropEvent) -> Option<Uuid> {
+    match event {
+        DropEvent::OfferStatusChanged { offer_id, .. }
+        | DropEvent::TransferCompleted { offer_id, .. }
+        | DropEvent::TransferFailed { offer_id, .. } => Some(*offer_id),
+        DropEvent::TransferProgress(progress) => Some(progress.offer_id),
+        DropEvent::OfferReceived(_) | DropEvent::OfferAutoAccepted(_) | DropEvent::PeersUpdated(_) => {
+            None
+        }
+    }
+}
+
+/// Apply one status event to the record it is about.
+fn update_record(record: &mut DropRecord, event: &DropEvent) {
+    match event {
+        DropEvent::OfferStatusChanged { status, .. } => {
+            record.status = match status {
+                OfferStatus::Accepted => match &record.payload {
+                    OfferPayload::Files { files } => DropStatus::Transferring {
+                        transferred: 0,
+                        total: files.iter().map(|file| file.size).sum(),
+                    },
+                    _ => DropStatus::Completed,
+                },
+                OfferStatus::Pending => DropStatus::PendingApproval,
+                OfferStatus::Rejected => DropStatus::Rejected,
+            };
         }
         DropEvent::TransferProgress(progress) => {
-            if let Some(record) = s
-                .records
-                .iter_mut()
-                .find(|record| record.offer_id == progress.offer_id)
-            {
-                record.status = DropStatus::Transferring {
-                    transferred: progress.transferred_bytes,
-                    total: progress.total_bytes,
-                };
-            }
+            record.status = DropStatus::Transferring {
+                transferred: progress.transferred_bytes,
+                total: progress.total_bytes,
+            };
         }
-        DropEvent::TransferCompleted {
-            offer_id,
-            saved_paths,
-        } => {
-            if let Some(record) = s
-                .records
-                .iter_mut()
-                .find(|record| record.offer_id == *offer_id)
-            {
-                record.status = DropStatus::Completed;
-                record.saved_paths = saved_paths.clone();
-            }
+        DropEvent::TransferCompleted { saved_paths, .. } => {
+            record.status = DropStatus::Completed;
+            record.saved_paths = saved_paths.clone();
         }
-        DropEvent::TransferFailed { offer_id, error } => {
-            if let Some(record) = s
-                .records
-                .iter_mut()
-                .find(|record| record.offer_id == *offer_id)
-            {
-                record.status = DropStatus::Failed(error.clone());
-            }
-            s.notice = Some(Notice::error(format!("Transfer failed: {error}")));
+        DropEvent::TransferFailed { error, .. } => {
+            record.status = DropStatus::Failed(error.clone());
         }
-        DropEvent::PeersUpdated(_) => {}
+        DropEvent::OfferReceived(_) | DropEvent::OfferAutoAccepted(_) | DropEvent::PeersUpdated(_) => {}
     }
 }
 
