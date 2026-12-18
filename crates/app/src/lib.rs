@@ -6,6 +6,7 @@ mod backend;
 mod open_file;
 #[cfg(test)]
 mod props;
+mod single_instance;
 mod state;
 #[cfg(not(target_os = "android"))]
 mod tray;
@@ -60,8 +61,20 @@ pub fn run_desktop() {
     init_tracing();
 
     let headless = rune::is_headless();
-    let background = std::env::args().any(|arg| arg == "--background");
+    let launch = single_instance::Launch::from_args(std::env::args().skip(1));
+    let background = launch.background;
     rune::set_app_id(state::APP_ID);
+
+    // A second launch (e.g. opening the app while the tray started by `service install`
+    // runs) hands over to the running instance instead of adding another tray icon.
+    let primary = if headless {
+        None
+    } else {
+        match single_instance::claim(&launch) {
+            single_instance::Claim::Primary(primary) => Some(primary),
+            single_instance::Claim::Forwarded => return,
+        }
+    };
 
     if !headless {
         let identity = rune_notify::Identity::new(state::APP_ID, "Taildrop").icon_name("taildrop");
@@ -90,6 +103,17 @@ pub fn run_desktop() {
         rune_notify::on_click(move |_click: rune_notify::Click| {
             worker::open_window();
         });
+        if let Some(primary) = primary {
+            let handle = handle.clone();
+            primary.serve(move |launch| {
+                if !launch.background {
+                    handle.open();
+                }
+                if !launch.paths.is_empty() {
+                    handle.update(move |s, _tx| state::send_files(s, launch.paths));
+                }
+            });
+        }
         #[cfg(not(target_os = "android"))]
         {
             _tray = tray::install(handle);
