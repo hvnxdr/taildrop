@@ -1,0 +1,62 @@
+name: Bug report
+description: Something doesn't work as expected.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. For security issues, don't use this form: follow [SECURITY.md](https://github.com/hvnxdr/taildrop/blob/main/SECURITY.md) instead.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `taildrop daemon` on the laptop
+        2. Share a photo from the Android app
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Taildrop version
+      description: Output of `taildrop --version`, or the version in the app.
+    validations:
+      required: true
+  - type: dropdown
+    id: platforms
+    attributes:
+      label: Platforms involved
+      description: Pick every platform involved, for both the sender and the receiver.
+      multiple: true
+      options:
+        - Linux
+        - macOS
+        - Windows
+        - Android
+    validations:
+      required: true
+  - type: input
+    id: tailscale
+    attributes:
+      label: Tailscale version
+      description: Output of `tailscale version`.
+  - type: textarea
+    id: status
+    attributes:
+      label: Diagnostics
+      description: Output of `taildrop doctor` and `taildrop status --json`. Remove anything you don't want to share, such as host names or IP addresses.
+      render: shell
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: "Relevant log output. Linux service: `taildrop service logs -n 200`. Add `--verbose` to CLI commands for more detail."
+      render: shell

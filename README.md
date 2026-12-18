@@ -1,8 +1,22 @@
 # Taildrop
 
+[![CI](https://github.com/hvnxdr/taildrop/actions/workflows/ci.yml/badge.svg)](https://github.com/hvnxdr/taildrop/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/hvnxdr/taildrop)](https://github.com/hvnxdr/taildrop/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Pure P2P AirDrop / Quick Share over [Tailscale](https://tailscale.com) for Linux, macOS, Windows, and Android.
 
 No central server, no accounts, no pairing passwords. Every device has a persistent Ed25519 identity, offers are signed end-to-end, and file transfers resume over HTTP Range requests. Built in Rust with the [`anomalyco/rune`](https://github.com/anomalyco/rune) native UI toolkit.
+
+> [!NOTE]
+> This is an independent open-source project. It isn't affiliated with or endorsed by Tailscale Inc., and it's separate from Tailscale's built-in Taildrop feature.
+
+| Platform | Status |
+| --- | --- |
+| Linux (x86_64) | Prebuilt release, installer, self-updating |
+| Android (arm64) | Prebuilt signed APK, self-updating |
+| macOS | Build from source |
+| Windows | Build from source |
 
 ## Install
 
@@ -21,7 +35,22 @@ curl -fsSL https://github.com/hvnxdr/taildrop/releases/latest/download/install.s
 
 **Android:** download `taildrop-arm64-v8a.apk` from the [latest release](https://github.com/hvnxdr/taildrop/releases/latest).
 
-**From source:** `scripts/install-linux.sh` builds this checkout and installs it the same way.
+**From source:** on Linux, `scripts/install-linux.sh` builds this checkout and installs it the same way. On macOS and Windows, build with `cargo build --release -p taildrop-app -p taildrop-cli` (see [Quick start](#quick-start)).
+
+## How it works
+
+```text
+ Sender                                        Receiver (port 7331)
+   │  1. POST /v1/offer    signed offer ──────────▶│  check signature + device ID
+   │                                               │  apply trust policy: auto-accept / prompt / block
+   │◀──────────────── 2. accepted (or pending) ────│
+   │◀─ 3. GET /v1/transfers/<offer>/<file> ────────│  pull each file, resuming with Range
+   │◀─ 4. POST /v1/transfers/<offer>/complete ─────│  check SHA-256, move into ~/Downloads/Taildrop
+```
+
+- **Discovery:** peers come from `tailscale status`, plus peers you add by hand. Devices also share the peers they know about (`GET /v1/peers`), so adding one device is usually enough.
+- **Transport:** plain HTTP inside your tailnet. Tailscale's WireGuard tunnel encrypts it, and your tailnet ACLs decide who can connect.
+- **Trust:** each device has its own policy. See [SECURITY.md](SECURITY.md) for the threat model and known limitations. Auto-accept is on by default; run `taildrop config set auto_accept false` to approve new senders by hand.
 
 ## Workspace layout
 
@@ -30,8 +59,9 @@ curl -fsSL https://github.com/hvnxdr/taildrop/releases/latest/download/install.s
 | `crates/core` | `taildrop-core`: device identity and trust store, signed offer protocol, HTTP server/client with Range resume, Tailscale peer discovery, and the `TaildropNode` API. |
 | `crates/cli` | `taildrop` binary: `status`, `peers`, `trust`, `config`, `send`, `daemon`, and `completions` subcommands with JSON/NDJSON/plain output, `--dry-run`, and stdin piping. |
 | `crates/app` | Rune GUI (`taildrop-app`) for Linux, macOS, Windows, and Android (`cdylib`). |
+| `crates/model` | Model-based test host for the offer lifecycle, run by `scripts/tear.sh`. |
 | `android/` | Android manifest, `TaildropActivity`, and `TaildropForegroundService`. |
-| `scripts/` | Zero-Gradle Android APK builder (`scripts/build-android.sh`). |
+| `scripts/` | Zero-Gradle Android APK builder (`build-android.sh`), source installer (`install-linux.sh`), and test runner (`tear.sh`). |
 | `packaging/` | Background service templates for Linux and macOS. |
 
 ## Quick start
@@ -133,3 +163,24 @@ Build a signed `arm64-v8a` APK without Gradle (requires JDK 17, `kotlinc`, Andro
 - **M1 — Desktop + CLI + Rune UI (done):** signed P2P offers, resumable transfers, peer discovery & gossip, `taildrop` CLI daemon, and neutral Split Inspector Rune desktop app with tray & notifications.
 - **M2 — Android (done):** Rune Android host (`TaildropActivity`), `TaildropForegroundService` for 24/7 background receiving, Android Share Sheet (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`), responsive mobile UI, and zero-Gradle signed APK build.
 - **M3 — Polish:** folder streaming, clipboard sync, QR code pairing, and Quick Settings Tile.
+
+## FAQ
+
+**How is this different from Tailscale's Taildrop?**
+Tailscale's Taildrop sends files through the Tailscale client, between devices owned by the same user. This project is a separate app that runs its own service on top of your tailnet. It adds links and text, a trust policy for each device, resumable transfers, a CLI made for scripts, and an Android share target. It also works between devices owned by different users, as long as your ACLs let them reach each other.
+
+**Do I need Tailscale's file sharing turned on?**
+No. Taildrop only needs the devices to reach each other over the tailnet on TCP port 7331, or the port you set.
+
+**Does it work without Tailscale?**
+It runs on any network where the devices can reach each other, but transfers are plain HTTP. Without Tailscale's encryption, anyone on the network can read them. Use it on a tailnet.
+
+## Contributing
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, tests, and pull request guidelines, and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Use [Discussions](https://github.com/hvnxdr/taildrop/discussions) for questions and ideas.
+
+Report security vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+[MIT](LICENSE)
