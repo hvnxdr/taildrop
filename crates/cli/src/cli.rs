@@ -9,10 +9,16 @@ use taildrop_core::TrustPolicy;
 
 use crate::output::OutputFormat;
 
+/// Release version: `TAILDROP_VERSION` from the release build, else the crate version.
+pub const VERSION: &str = match option_env!("TAILDROP_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Parser, Debug)]
 #[command(
     name = "taildrop",
-    version,
+    version = VERSION,
     about = "Pure P2P cross-device sharing (links, text, files) over Tailscale"
 )]
 pub struct Cli {

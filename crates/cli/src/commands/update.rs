@@ -9,7 +9,7 @@ use crate::cli::UpdateArgs;
 use crate::exit::{CliError, CliResult};
 
 pub async fn run(ctx: &AppContext, args: UpdateArgs) -> CliResult<()> {
-    let current = option_env!("TAILDROP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    let current = crate::cli::VERSION;
 
     let update = match args.version.as_deref() {
         Some(tag) => Some(
