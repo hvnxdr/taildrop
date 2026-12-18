@@ -14,6 +14,7 @@ pub mod receive;
 pub mod send;
 pub mod service;
 pub mod status;
+pub mod tray_autostart;
 pub mod trust;
 pub mod uninstall;
 pub mod update;

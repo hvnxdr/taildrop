@@ -8,13 +8,11 @@ use std::time::{Duration, Instant};
 
 use rune::{AppHandle, FileHandle};
 use rune_notify::Notification;
-use taildrop_core::{
-    DropEvent, NodeConfig, OfferPayload, OfferResponse, OfferStatus, TaildropNode,
-};
-use tokio::sync::broadcast::error::RecvError;
+use taildrop_core::{DropEvent, OfferPayload, OfferResponse, OfferStatus};
 use tokio::sync::mpsc::UnboundedReceiver;
 use uuid::Uuid;
 
+use crate::backend::{self, Backend, EventItem};
 use crate::state::{self, Command, Notice, PendingShare, QuickPayload, State};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
@@ -122,12 +120,19 @@ fn fail_startup(app: &UiSlot, message: String) {
     });
 }
 
-async fn sync_ui_state(node: &TaildropNode, app: &UiSlot) {
-    let device_name = node.identity.name.clone();
-    let listen_addr = node.listen_addr.to_string();
-    let tailscale_ip = node.tailscale_ip().await.map(|ip| ip.to_string());
-    let peers = node.peers().await;
-    let records = node.records().await;
+async fn sync_ui_state(backend: &Backend, app: &UiSlot) {
+    let summary = match backend.summary().await {
+        Ok(summary) => summary,
+        Err(err) => {
+            tracing::warn!("couldn't read the Taildrop node's status: {err:#}");
+            return;
+        }
+    };
+    let peers = backend.peers().await;
+    let records = backend.records().await;
+    let tailscale_ip = summary.tailscale_ip.map(|ip| ip.to_string());
+    let device_name = summary.device_name;
+    let listen_addr = summary.listen_addr.to_string();
 
     app.update(move |s, tx| {
         tx.instant();
@@ -135,35 +140,96 @@ async fn sync_ui_state(node: &TaildropNode, app: &UiSlot) {
         s.listen_addr = Some(listen_addr);
         s.listening = true;
         s.startup_error = None;
-        let refreshing = s.refreshing;
-        state::set_peers(s, peers, tailscale_ip, refreshing);
+        match peers {
+            Ok(peers) => {
+                let refreshing = s.refreshing;
+                state::set_peers(s, peers, tailscale_ip, refreshing);
+            }
+            Err(_) => {
+                if tailscale_ip.is_some() {
+                    s.tailscale_ip = tailscale_ip;
+                }
+            }
+        }
         state::merge_records(s, records);
     });
 }
 
 async fn run(app: UiSlot, mut cmd_rx: UnboundedReceiver<Command>) {
-    let node = match TaildropNode::start(NodeConfig::default()).await {
-        Ok(node) => node,
+    spawn_update_check(&app, false);
+    let socket = backend::control_socket_path();
+    let mut grace = Duration::ZERO;
+    loop {
+        let backend = match backend::connect(&socket, grace, |message| {
+            tracing::info!("{message}");
+            app.update(move |s, tx| {
+                tx.instant();
+                s.listening = false;
+                s.notice = Some(Notice::info(message));
+            });
+        })
+        .await
+        {
+            Ok(backend) => backend,
+            Err(err) => {
+                let message = format!("Couldn't start the Taildrop service: {err:#}");
+                tracing::error!("{message}");
+                fail_startup(&app, message);
+                return;
+            }
+        };
+
+        match serve(&backend, &app, &mut cmd_rx).await {
+            Served::Shutdown => return,
+            Served::Disconnected => {
+                tracing::warn!("lost the Taildrop daemon; reconnecting");
+                app.update(|s, tx| {
+                    tx.instant();
+                    s.listening = false;
+                });
+                #[cfg(daemon_backend)]
+                {
+                    grace = backend::DAEMON_RECONNECT_GRACE;
+                }
+            }
+        }
+    }
+}
+
+enum Served {
+    /// The UI's command channel closed.
+    Shutdown,
+    /// The node's event stream ended (the daemon went away); pick a backend again.
+    Disconnected,
+}
+
+async fn serve(backend: &Backend, app: &UiSlot, cmd_rx: &mut UnboundedReceiver<Command>) -> Served {
+    let mut events = match backend.events().await {
+        Ok(events) => events,
         Err(err) => {
-            let message = format!("Couldn't start the Taildrop service: {err}");
-            tracing::error!("{message}");
-            fail_startup(&app, message);
-            return;
+            tracing::warn!("couldn't subscribe to Taildrop events: {err:#}");
+            return Served::Disconnected;
         }
     };
+    let port = match backend.summary().await {
+        Ok(summary) => {
+            tracing::info!(
+                listen_addr = %summary.listen_addr,
+                device_name = %summary.device_name,
+                daemon = backend.is_daemon(),
+                "taildrop-app connected to its node"
+            );
+            summary.listen_addr.port()
+        }
+        Err(err) => {
+            tracing::warn!("couldn't read the Taildrop node's status: {err:#}");
+            return Served::Disconnected;
+        }
+    };
+    sync_ui_state(backend, app).await;
 
-    tracing::info!(
-        listen_addr = %node.listen_addr,
-        device_name = %node.identity.name,
-        "taildrop-app node started"
-    );
-    sync_ui_state(&node, &app).await;
-
-    let mut events = node.subscribe();
-    let port = node.listen_addr.port();
     let refresh_in_flight = Arc::new(AtomicBool::new(false));
-    start_refresh(&node, &app, port, &refresh_in_flight);
-    spawn_update_check(&app, false);
+    start_refresh(backend, app, port, &refresh_in_flight);
 
     let mut ticker = tokio::time::interval(REFRESH_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -175,15 +241,15 @@ async fn run(app: UiSlot, mut cmd_rx: UnboundedReceiver<Command>) {
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                start_refresh(&node, &app, port, &refresh_in_flight);
+                start_refresh(backend, app, port, &refresh_in_flight);
             }
             command = cmd_rx.recv() => {
-                let Some(command) = command else { break };
-                handle_command(&node, &app, command, port, &refresh_in_flight);
+                let Some(command) = command else { return Served::Shutdown };
+                handle_command(backend, app, command, port, &refresh_in_flight);
             }
-            event = events.recv() => {
+            event = events.next() => {
                 match event {
-                    Ok(event) => {
+                    EventItem::Event(event) => {
                         if let DropEvent::TransferProgress(progress) = &event {
                             let now = Instant::now();
                             let due = progress.transferred_bytes >= progress.total_bytes
@@ -193,24 +259,29 @@ async fn run(app: UiSlot, mut cmd_rx: UnboundedReceiver<Command>) {
                             }
                             last_progress = Some(now);
                         }
-                        handle_event(&app, event, &mut sender_names);
+                        handle_event(app, event, &mut sender_names);
                     }
-                    Err(RecvError::Lagged(skipped)) => {
+                    EventItem::Lagged(skipped) => {
                         tracing::warn!(skipped, "drop event stream lagged; syncing records");
-                        spawn_records_sync(&node, &app);
+                        spawn_records_sync(backend, app);
                     }
-                    Err(RecvError::Closed) => break,
+                    EventItem::Closed => {
+                        if backend.is_daemon() {
+                            return Served::Disconnected;
+                        }
+                        return Served::Shutdown;
+                    }
                 }
             }
         }
     }
 }
 
-fn spawn_records_sync(node: &TaildropNode, app: &UiSlot) {
-    let node = node.clone();
+fn spawn_records_sync(backend: &Backend, app: &UiSlot) {
+    let backend = backend.clone();
     let app = app.clone();
     tokio::spawn(async move {
-        let records = node.records().await;
+        let records = backend.records().await;
         app.update(move |s, tx| {
             tx.instant();
             state::merge_records(s, records);
@@ -218,23 +289,23 @@ fn spawn_records_sync(node: &TaildropNode, app: &UiSlot) {
     });
 }
 
-fn start_refresh(node: &TaildropNode, app: &UiSlot, port: u16, in_flight: &Arc<AtomicBool>) {
+fn start_refresh(backend: &Backend, app: &UiSlot, port: u16, in_flight: &Arc<AtomicBool>) {
     if in_flight.swap(true, Ordering::AcqRel) {
         return;
     }
-    let node = node.clone();
+    let backend = backend.clone();
     let app = app.clone();
     let flag = Arc::clone(in_flight);
     tokio::spawn(async move {
-        refresh_now(&node, &app, port).await;
+        refresh_now(&backend, &app, port).await;
         flag.store(false, Ordering::Release);
     });
 }
 
-async fn refresh_now(node: &TaildropNode, app: &UiSlot, port: u16) {
-    let result = node.refresh_peers(port).await;
-    let tailscale_ip = node.tailscale_ip().await.map(|ip| ip.to_string());
-    let records = node.records().await;
+async fn refresh_now(backend: &Backend, app: &UiSlot, port: u16) {
+    let result = backend.refresh_peers(port).await;
+    let tailscale_ip = backend.tailscale_ip().await.map(|ip| ip.to_string());
+    let records = backend.records().await;
 
     match result {
         Ok(peers) => {
@@ -262,7 +333,7 @@ async fn refresh_now(node: &TaildropNode, app: &UiSlot, port: u16) {
 }
 
 fn handle_command(
-    node: &TaildropNode,
+    backend: &Backend,
     app: &UiSlot,
     command: Command,
     port: u16,
@@ -270,25 +341,26 @@ fn handle_command(
 ) {
     match command {
         Command::SyncUi => {
-            let node = node.clone();
+            let backend = backend.clone();
             let app = app.clone();
             let refresh_in_flight = Arc::clone(refresh_in_flight);
             tokio::spawn(async move {
-                sync_ui_state(&node, &app).await;
-                start_refresh(&node, &app, port, &refresh_in_flight);
+                sync_ui_state(&backend, &app).await;
+                start_refresh(&backend, &app, port, &refresh_in_flight);
             });
         }
-        Command::RefreshPeers => start_refresh(node, app, port, refresh_in_flight),
+        Command::RefreshPeers => start_refresh(backend, app, port, refresh_in_flight),
         Command::AddPeer(target) => {
-            let node = node.clone();
+            let backend = backend.clone();
             let app = app.clone();
             tokio::spawn(async move {
                 let target_label = target.trim().to_string();
-                match node.add_manual_peer(&target).await {
+                match backend.add_peer(&target).await {
                     Ok(status) => {
-                        let peers = node.peers().await;
-                        let tailscale_ip = node.tailscale_ip().await.map(|ip| ip.to_string());
+                        let peers = backend.peers().await;
+                        let tailscale_ip = backend.tailscale_ip().await.map(|ip| ip.to_string());
                         let addr = status.addr;
+                        let added = status.clone();
                         let notice = if status.app_ready {
                             Notice::success(format!("Paired with {}", status.name))
                         } else {
@@ -296,6 +368,13 @@ fn handle_command(
                         };
                         app.update(move |s, tx| {
                             tx.instant();
+                            let peers = peers.unwrap_or_else(|_| {
+                                let mut known = s.peers.clone();
+                                if !known.iter().any(|p| p.addr == added.addr) {
+                                    known.push(added);
+                                }
+                                known
+                            });
                             let refreshing = s.refreshing;
                             state::set_peers(s, peers, tailscale_ip, refreshing);
                             s.selected = Some(addr);
@@ -366,7 +445,7 @@ fn handle_command(
             peer_name,
             paths,
         } => {
-            let node = node.clone();
+            let backend = backend.clone();
             let app = app.clone();
             tokio::spawn(async move {
                 let count = paths.len();
@@ -375,8 +454,10 @@ fn handle_command(
                 } else {
                     format!("{count} files")
                 };
-                let result = node.send_files(peer_addr, peer_name.clone(), paths).await;
-                let records = node.records().await;
+                let result = backend
+                    .send_files(peer_addr, peer_name.clone(), paths)
+                    .await;
+                let records = backend.records().await;
                 let notice = send_outcome(&peer_name, &what, result);
                 app.update(move |s, tx| {
                     tx.instant();
@@ -390,7 +471,7 @@ fn handle_command(
             peer_name,
             files,
         } => {
-            let node = node.clone();
+            let backend = backend.clone();
             let app = app.clone();
             tokio::spawn(async move {
                 let staged =
@@ -422,8 +503,10 @@ fn handle_command(
                 } else {
                     format!("{count} files")
                 };
-                let result = node.send_files(peer_addr, peer_name.clone(), paths).await;
-                let records = node.records().await;
+                let result = backend
+                    .send_files(peer_addr, peer_name.clone(), paths)
+                    .await;
+                let records = backend.records().await;
                 let notice = send_outcome(&peer_name, &what, result);
                 app.update(move |s, tx| {
                     tx.instant();
@@ -437,21 +520,22 @@ fn handle_command(
             peer_name,
             payload,
         } => {
-            let node = node.clone();
+            let backend = backend.clone();
             let app = app.clone();
             tokio::spawn(async move {
                 let (what, result) = match payload {
                     QuickPayload::Link { url, title } => (
                         "link",
-                        node.send_link(peer_addr, peer_name.clone(), url, title)
+                        backend
+                            .send_link(peer_addr, peer_name.clone(), url, title)
                             .await,
                     ),
                     QuickPayload::Text(text) => (
                         "message",
-                        node.send_text(peer_addr, peer_name.clone(), text).await,
+                        backend.send_text(peer_addr, peer_name.clone(), text).await,
                     ),
                 };
-                let records = node.records().await;
+                let records = backend.records().await;
                 let notice = send_outcome(&peer_name, what, result);
                 app.update(move |s, tx| {
                     tx.instant();
@@ -461,10 +545,10 @@ fn handle_command(
             });
         }
         Command::AcceptOffer(offer_id) => {
-            let node = node.clone();
+            let backend = backend.clone();
             let app = app.clone();
             tokio::spawn(async move {
-                if let Err(err) = node.accept_offer(offer_id).await {
+                if let Err(err) = backend.accept_offer(offer_id).await {
                     let message = format!("Couldn't accept the drop: {err}");
                     app.update(move |s, tx| {
                         tx.instant();
@@ -474,10 +558,10 @@ fn handle_command(
             });
         }
         Command::DeclineOffer(offer_id) => {
-            let node = node.clone();
+            let backend = backend.clone();
             let app = app.clone();
             tokio::spawn(async move {
-                if let Err(err) = node.reject_offer(offer_id).await {
+                if let Err(err) = backend.reject_offer(offer_id).await {
                     let message = format!("Couldn't decline the drop: {err}");
                     app.update(move |s, tx| {
                         tx.instant();

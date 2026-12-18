@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use crate::cli::{ServiceArgs, ServiceCommand};
-use crate::commands::AppContext;
+use crate::commands::{AppContext, tray_autostart};
 use crate::exit::{CliError, CliResult};
 
 #[cfg(target_os = "macos")]
@@ -606,7 +606,11 @@ pub fn restart_if_installed(dry_run: bool) -> Result<bool> {
 /// Stop, disable, and remove the installed user service, if present. Returns `Ok(true)` when
 /// a service was installed.
 pub fn uninstall_if_installed(dry_run: bool) -> Result<bool> {
-    if !platform_supported() || !is_service_installed() {
+    if !platform_supported() {
+        return Ok(false);
+    }
+    tray_autostart::uninstall(dry_run)?;
+    if !is_service_installed() {
         return Ok(false);
     }
     if dry_run {
@@ -630,7 +634,8 @@ pub async fn run(ctx: &AppContext, args: ServiceArgs) -> CliResult<()> {
             port,
             download_dir,
             prompt,
-        } => install(ctx, port, download_dir, prompt),
+            no_tray,
+        } => install(ctx, port, download_dir, prompt, no_tray),
         ServiceCommand::Uninstall => uninstall(ctx),
         ServiceCommand::Start => lifecycle(ctx, "start"),
         ServiceCommand::Stop => lifecycle(ctx, "stop"),
@@ -656,6 +661,7 @@ fn install(
     port: Option<u16>,
     download_dir: Option<PathBuf>,
     prompt: bool,
+    no_tray: bool,
 ) -> CliResult<()> {
     let exe = std::env::current_exe().map_err(|err| {
         CliError::general(format!("failed to determine current executable: {err}"))
@@ -668,6 +674,16 @@ fn install(
             .map_err(|err| CliError::general(err.context("failed to install service unit")))?;
         install_platform(&path)?;
     }
+    // The service is up either way; a tray that can't be set up is reported, not fatal.
+    let tray = tray_autostart::install(ctx.dry_run, no_tray).unwrap_or_else(|err| {
+        tray_autostart::TrayOutcome {
+            enabled: false,
+            path: tray_autostart::autostart_path(),
+            app: None,
+            launched: false,
+            note: Some(format!("{err:#}")),
+        }
+    });
 
     let path_display = path.display().to_string();
     let exe_display = exe.display().to_string();
@@ -683,6 +699,7 @@ fn install(
         "installed": !ctx.dry_run,
         "enabled": !ctx.dry_run,
         "started": !ctx.dry_run,
+        "tray": tray.to_json(),
     });
     let mut pairs: Vec<(&str, String)> = vec![
         ("Action", "install".to_string()),
@@ -697,6 +714,7 @@ fn install(
     }
     pairs.push(("Installed", (!ctx.dry_run).to_string()));
     pairs.push(("Started", (!ctx.dry_run).to_string()));
+    pairs.push(("Tray", tray.summary()));
     print_payload(ctx, &payload, &pairs)
 }
 
