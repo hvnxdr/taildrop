@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow};
 use futures_util::future::join_all;
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tokio::sync::{RwLock, broadcast};
 use tracing::warn;
@@ -56,13 +57,15 @@ impl Default for NodeConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DropDirection {
     Incoming,
     Outgoing,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DropStatus {
     PendingApproval,
     Transferring { transferred: u64, total: u64 },
@@ -71,7 +74,7 @@ pub enum DropStatus {
     Failed(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DropRecord {
     pub offer_id: Uuid,
     pub direction: DropDirection,
@@ -330,6 +333,23 @@ impl TaildropNode {
 
     pub async fn records(&self) -> Vec<DropRecord> {
         self.records.read().await.clone()
+    }
+
+    pub async fn pending_incoming(&self) -> Vec<OfferRequest> {
+        let mut offers: Vec<OfferRequest> = self
+            .server_state
+            .pending_incoming
+            .read()
+            .await
+            .values()
+            .cloned()
+            .collect();
+        offers.sort_by(|a, b| {
+            b.timestamp_unix
+                .cmp(&a.timestamp_unix)
+                .then_with(|| a.offer_id.cmp(&b.offer_id))
+        });
+        offers
     }
 
     pub async fn tailscale_ip(&self) -> Option<Ipv4Addr> {

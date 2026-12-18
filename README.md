@@ -73,8 +73,14 @@ Once installed (`cargo install --path crates/cli`), the binary is simply `taildr
 - `taildrop uninstall [--purge]` — remove installed binaries, desktop entry, icon, and background service. `--purge` also removes your identity and configuration directory.
 - `taildrop pair [--port <port>] [--no-qr]` — print pairing details and a scannable Unicode QR code for this device. Plain output prints just `ip:port`, so `addr=$(taildrop pair)` works in scripts.
 - `taildrop completions <shell>` — print shell completion scripts for bash, zsh, fish, PowerShell, or Elvish.
+- `taildrop inbox [list|accept [<offer-id>] [--all]|reject [<offer-id>] [--all]|watch]` — inspect and act on pending incoming drops from the running daemon.
+- `taildrop receive [--bind <addr:port>] [--port <port>] [--output <dir>] [--stdout] [--timeout <secs>]` — receive a single drop headlessly and exit, either saving files to `--output` or printing text/link payloads with `--stdout`.
+- `taildrop history [-n <limit>]` — show recent sent and received drops from the running daemon (default 20 entries).
+- `taildrop app [--background]` — launch the Taildrop desktop GUI (`taildrop-app`), optionally starting minimized in the system tray.
+- `taildrop cli search <query...> [-n <limit>]` — discover CLI commands by intent, scoring command paths, descriptions, and flags; returns the top matches (default 5).
+- `taildrop schema [command...]` — print a machine-readable JSON schema for the CLI or for a specific command path (for example `taildrop schema peers add`).
 
-Global options include `--json` / `--format table|json|ndjson|plain` for machine-readable output, `--dry-run` to resolve the target and validate inputs without sending, `--config-dir <dir>`, `--quiet`, `--verbose`, `--no-color`, and `--non-interactive` (alias `--yes`). `taildrop send` in plain format prints only the offer ID, so it can be captured in scripts (`id=$(taildrop send phone photo.jpg)`); `taildrop daemon --format ndjson` emits one JSON event per line on stdout.
+Global options include `--json` / `--format table|json|ndjson|plain` for machine-readable output, `--dry-run` to resolve the target and validate inputs without sending, `--config-dir <dir>`, `--standalone` to bypass any running local daemon, `--socket <path>` (or `TAILDROP_SOCKET`) to override the daemon control socket path, `--quiet`, `--verbose`, `--no-color`, and `--non-interactive` (alias `--yes`). `taildrop send` in plain format prints only the offer ID, so it can be captured in scripts (`id=$(taildrop send phone photo.jpg)`); `taildrop daemon --format ndjson` emits one JSON event per line on stdout.
 
 Identity is stored in `~/.config/taildrop/identity.json` (platform config dir on other OSes).
 

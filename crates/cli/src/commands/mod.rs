@@ -1,11 +1,16 @@
 //! CLI command implementations and shared application context.
 
+pub mod app;
 pub mod completions;
 pub mod config;
 pub mod daemon;
 pub mod doctor;
+pub mod history;
+pub mod inbox;
+pub mod introspect;
 pub mod pair;
 pub mod peers;
+pub mod receive;
 pub mod send;
 pub mod service;
 pub mod status;
@@ -29,6 +34,19 @@ pub struct AppContext {
     pub dry_run: bool,
     #[allow(dead_code)]
     pub non_interactive: bool,
+    pub standalone: bool,
+    pub socket: Option<PathBuf>,
+}
+
+impl AppContext {
+    pub fn control_socket_path(&self) -> PathBuf {
+        self.socket
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| {
+                taildrop_core::control::default_control_socket_path(&self.config_dir)
+            })
+    }
 }
 
 /// Resolve a user-supplied peer target into a socket address and a display name.

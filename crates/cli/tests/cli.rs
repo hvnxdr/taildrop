@@ -18,8 +18,11 @@ use predicates::prelude::*;
 use serde_json::Value;
 use taildrop_core::identity::current_os;
 use taildrop_core::{
-    DeviceIdentity, DropEvent, NodeConfig, TaildropNode, TrustPolicy, TrustStore, TrustedPeer,
+    DeviceIdentity, DropEvent, NodeConfig, OfferStatus, TaildropNode, TrustPolicy, TrustStore,
+    TrustedPeer,
 };
+#[cfg(unix)]
+use taildrop_core::{DropStatus, control::start_control_server};
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -1386,5 +1389,518 @@ fn pair_table_no_qr_prints_address_without_qr_blocks() {
     assert!(
         !stdout.chars().any(|c| matches!(c, '▀' | '▄' | '█')),
         "pair --no-qr output must not contain QR blocks: {stdout:?}"
+    );
+}
+
+async fn start_ephemeral_node(
+    config_dir: PathBuf,
+    download_dir: PathBuf,
+    device_name: &str,
+    auto_accept_default: bool,
+) -> TaildropNode {
+    TaildropNode::start(NodeConfig {
+        bind_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        port: 0,
+        config_dir,
+        download_dir,
+        device_name: Some(device_name.into()),
+        auto_accept_default,
+        ephemeral_identity: true,
+        tailscale_discovery: false,
+    })
+    .await
+    .expect("start ephemeral test node")
+}
+
+fn isolated_child_command(env: &TestEnv) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_taildrop"));
+    cmd.env("TAILDROP_CONFIG_DIR", env.config_dir())
+        .env("TAILDROP_DOWNLOAD_DIR", env.download_dir())
+        .env("PATH", env.config_dir())
+        .env("NO_COLOR", "1")
+        .env_remove("RUST_LOG")
+        .env_remove("TAILDROP_LOG")
+        .env_remove("TAILDROP_PORT")
+        .env_remove("TAILDROP_AUTO_ACCEPT")
+        .env_remove("TAILDROP_DEFAULT_PEER")
+        .env_remove("TAILDROP_DEVICE_NAME")
+        .env_remove("TAILDROP_LOCAL_IP")
+        .env_remove("TAILDROP_SOCKET")
+        .env_remove("CLICOLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    cmd
+}
+
+fn free_local_port() -> u16 {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .expect("bind ephemeral local port");
+    listener.local_addr().expect("local addr").port()
+}
+
+async fn wait_for_tcp_listener(addr: SocketAddr) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            // The receiver announces itself right after subscribing; give it a brief
+            // moment so no early offer event can be missed.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "process did not start listening on {addr} within 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_control_socket_status_inbox_and_history_end_to_end() {
+    let receiver_env = TestEnv::new();
+    let receiver = start_ephemeral_node(
+        receiver_env.config_dir().to_path_buf(),
+        receiver_env.download_dir().to_path_buf(),
+        "daemon-receiver",
+        false,
+    )
+    .await;
+    let socket_path = receiver_env.config_dir().join("control.sock");
+    let handle = start_control_server(receiver.clone(), socket_path.clone())
+        .await
+        .expect("start control server");
+
+    let config_arg = receiver_env
+        .config_dir()
+        .to_str()
+        .expect("UTF-8 config dir");
+    let socket_arg = socket_path.to_str().expect("UTF-8 socket path");
+
+    // `status` sees the running daemon and an empty inbox.
+    let assert = receiver_env
+        .cmd()
+        .args([
+            "status",
+            "--config-dir",
+            config_arg,
+            "--socket",
+            socket_arg,
+            "--json",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+    let status = json_stdout(assert.get_output());
+    assert_eq!(status["daemon_running"].as_bool(), Some(true));
+    assert_eq!(status["pending_inbox"].as_u64(), Some(0));
+    assert_eq!(
+        status["daemon_addr"],
+        receiver.listen_addr.to_string()
+    );
+
+    // Send a text offer from a second node; it stays pending because auto-accept is off.
+    let sender_env = TestEnv::new();
+    let sender = start_ephemeral_node(
+        sender_env.config_dir().to_path_buf(),
+        sender_env.download_dir().to_path_buf(),
+        "daemon-sender",
+        false,
+    )
+    .await;
+    let response = sender
+        .send_text(
+            receiver.listen_addr,
+            "daemon-receiver".into(),
+            "pending text".into(),
+        )
+        .await
+        .expect("send pending text offer");
+    assert_eq!(response.status, OfferStatus::Pending);
+    let offer_id = response.offer_id;
+    let offer_id_str = offer_id.to_string();
+    let prefix = &offer_id_str[..8];
+
+    let list_inbox = || -> Value {
+        let assert = receiver_env
+            .cmd()
+            .args([
+                "inbox",
+                "list",
+                "--config-dir",
+                config_arg,
+                "--socket",
+                socket_arg,
+                "--json",
+            ])
+            .assert()
+            .success();
+        json_stdout(assert.get_output())
+    };
+
+    // The pending offer is listed with its offer_id.
+    let inbox = list_inbox();
+    let entries = inbox.as_array().expect("inbox JSON array");
+    assert_eq!(entries.len(), 1, "expected one pending offer: {inbox}");
+    assert_eq!(entries[0]["offer_id"].as_str(), Some(offer_id_str.as_str()));
+
+    // Dry-run accept reports the match but leaves the inbox untouched.
+    let assert = receiver_env
+        .cmd()
+        .args([
+            "inbox",
+            "accept",
+            prefix,
+            "--dry-run",
+            "--config-dir",
+            config_arg,
+            "--socket",
+            socket_arg,
+            "--json",
+        ])
+        .assert()
+        .success();
+    let dry = json_stdout(assert.get_output());
+    assert_eq!(dry["action"], "accept");
+    assert_eq!(dry["dry_run"].as_bool(), Some(true));
+    assert_eq!(dry["offer_id"].as_str(), Some(offer_id_str.as_str()));
+    assert_eq!(dry["count"].as_u64(), Some(1));
+    let inbox = list_inbox();
+    assert_eq!(
+        inbox.as_array().expect("inbox JSON array").len(),
+        1,
+        "dry-run accept must not remove the pending offer: {inbox}"
+    );
+
+    // Accepting by 8-char prefix removes it from the inbox.
+    let assert = receiver_env
+        .cmd()
+        .args([
+            "inbox",
+            "accept",
+            prefix,
+            "--config-dir",
+            config_arg,
+            "--socket",
+            socket_arg,
+            "--json",
+        ])
+        .assert()
+        .success();
+    let accepted = json_stdout(assert.get_output());
+    assert_eq!(accepted["action"], "accept");
+    assert_eq!(accepted["dry_run"].as_bool(), Some(false));
+    assert_eq!(accepted["offer_id"].as_str(), Some(offer_id_str.as_str()));
+    assert_eq!(accepted["count"].as_u64(), Some(1));
+    assert_eq!(list_inbox(), serde_json::json!([]));
+
+    // Wait for the node's background record task to mark the accepted offer completed.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let completed = receiver.records().await.iter().any(|record| {
+                record.offer_id == offer_id && record.status == DropStatus::Completed
+            });
+            if completed {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("receiver history record should become completed");
+
+    let assert = receiver_env
+        .cmd()
+        .args([
+            "history",
+            "--config-dir",
+            config_arg,
+            "--socket",
+            socket_arg,
+            "--json",
+        ])
+        .assert()
+        .success();
+    let history = json_stdout(assert.get_output());
+    let records = history.as_array().expect("history JSON array");
+    let record = records
+        .iter()
+        .find(|record| record["offer_id"].as_str() == Some(offer_id_str.as_str()))
+        .unwrap_or_else(|| panic!("history should list accepted offer {offer_id_str}: {history}"));
+    assert_eq!(record["direction"], "incoming");
+    assert_eq!(record["status"], "completed");
+
+    handle.shutdown();
+    assert!(!socket_path.exists());
+}
+
+#[test]
+fn inbox_and_history_without_running_daemon_exit_with_code_6() {
+    let env = TestEnv::new();
+    let missing_socket = env.config_dir().join("missing-control.sock");
+    assert!(!missing_socket.exists());
+    let missing_arg = missing_socket.to_str().expect("UTF-8 socket path");
+
+    let inbox_assert = env
+        .cmd()
+        .args(["inbox", "--socket", missing_arg, "--json"])
+        .assert()
+        .failure()
+        .code(6)
+        .stdout(predicate::str::is_empty());
+    let output = inbox_assert.get_output();
+    let stderr = std::str::from_utf8(&output.stderr).expect("stderr UTF-8");
+    let envelope = json_error_envelope(stderr);
+    assert_eq!(envelope["error"]["code"], "unavailable");
+
+    let history_assert = env
+        .cmd()
+        .args(["history", "--socket", missing_arg, "--json"])
+        .assert()
+        .failure()
+        .code(6)
+        .stdout(predicate::str::is_empty());
+    let output = history_assert.get_output();
+    let stderr = std::str::from_utf8(&output.stderr).expect("stderr UTF-8");
+    let envelope = json_error_envelope(stderr);
+    assert_eq!(envelope["error"]["code"], "unavailable");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receive_stdout_writes_exact_text_bytes() {
+    let receive_env = TestEnv::new();
+    let port = free_local_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let addr_arg = addr.to_string();
+
+    let child = isolated_child_command(&receive_env)
+        .args([
+            "receive",
+            "--bind",
+            &addr_arg,
+            "--stdout",
+            "--timeout",
+            "10",
+        ])
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn taildrop receive");
+    wait_for_tcp_listener(addr).await;
+
+    let sender_env = TestEnv::new();
+    let sender = start_ephemeral_node(
+        sender_env.config_dir().to_path_buf(),
+        sender_env.download_dir().to_path_buf(),
+        "receive-text-sender",
+        false,
+    )
+    .await;
+    let text = "exact raw text\nwith two lines ✓";
+    let response = sender
+        .send_text(addr, "receiver".into(), text.to_string())
+        .await
+        .expect("send text to receive process");
+    assert_eq!(response.status, OfferStatus::Accepted);
+
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("receive should exit after text")
+        .expect("wait for receive process");
+    assert!(
+        output.status.success(),
+        "receive --stdout failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, text.as_bytes());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receive_stdout_writes_exact_file_bytes() {
+    let receive_env = TestEnv::new();
+    let port = free_local_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let addr_arg = addr.to_string();
+
+    let child = isolated_child_command(&receive_env)
+        .args([
+            "receive",
+            "--bind",
+            &addr_arg,
+            "--stdout",
+            "--timeout",
+            "10",
+        ])
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn taildrop receive");
+    wait_for_tcp_listener(addr).await;
+
+    let sender_env = TestEnv::new();
+    let sender = start_ephemeral_node(
+        sender_env.config_dir().to_path_buf(),
+        sender_env.download_dir().to_path_buf(),
+        "receive-file-sender",
+        false,
+    )
+    .await;
+    let source_dir = tempfile::tempdir().expect("create source tempdir");
+    let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+    let src = source_dir.path().join("payload.bin");
+    fs::write(&src, &payload).expect("write source payload");
+
+    let response = sender
+        .send_files(addr, "receiver".into(), vec![src])
+        .await
+        .expect("send file to receive process");
+    assert_eq!(response.status, OfferStatus::Accepted);
+
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("receive should exit after file")
+        .expect("wait for receive process");
+    assert!(
+        output.status.success(),
+        "receive --stdout failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, payload);
+}
+
+#[test]
+fn receive_times_out_with_exit_code_5() {
+    let env = TestEnv::new();
+    let assert = env
+        .cmd()
+        .args([
+            "receive",
+            "--bind",
+            "127.0.0.1:0",
+            "--timeout",
+            "1",
+            "--json",
+        ])
+        .timeout(Duration::from_secs(10))
+        .assert()
+        .failure()
+        .code(5)
+        .stdout(predicate::str::is_empty());
+    let output = assert.get_output();
+    let stderr = std::str::from_utf8(&output.stderr).expect("stderr UTF-8");
+    let envelope = json_error_envelope(stderr);
+    assert_eq!(envelope["error"]["code"], "timeout");
+}
+
+#[test]
+fn cli_search_finds_commands_by_intent() {
+    let env = TestEnv::new();
+
+    let assert = env
+        .cmd()
+        .args(["cli", "search", "qr", "--json"])
+        .assert()
+        .success();
+    let hits = json_stdout(assert.get_output());
+    let names: Vec<&str> = hits
+        .as_array()
+        .expect("search JSON array")
+        .iter()
+        .filter_map(|hit| hit["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"taildrop pair"),
+        "search for 'qr' should match taildrop pair: {names:?}"
+    );
+
+    let assert = env
+        .cmd()
+        .args(["cli", "search", "accept pending", "--json"])
+        .assert()
+        .success();
+    let hits = json_stdout(assert.get_output());
+    let names: Vec<&str> = hits
+        .as_array()
+        .expect("search JSON array")
+        .iter()
+        .filter_map(|hit| hit["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"taildrop inbox accept"),
+        "search for 'accept pending' should match taildrop inbox accept: {names:?}"
+    );
+}
+
+#[test]
+fn schema_send_describes_args_and_unknown_command_exits_2() {
+    let env = TestEnv::new();
+
+    let assert = env
+        .cmd()
+        .args(["schema", "send", "--json"])
+        .assert()
+        .success();
+    let schema = json_stdout(assert.get_output());
+    assert_eq!(schema["name"], "taildrop send");
+    assert_eq!(schema["path"], serde_json::json!(["taildrop", "send"]));
+    let arg_ids: Vec<&str> = schema["args"]
+        .as_array()
+        .expect("schema args array")
+        .iter()
+        .filter_map(|arg| arg["id"].as_str())
+        .collect();
+    assert!(
+        arg_ids.contains(&"text"),
+        "schema send args missing text: {arg_ids:?}"
+    );
+    assert!(
+        arg_ids.contains(&"filename"),
+        "schema send args missing filename: {arg_ids:?}"
+    );
+
+    let assert = env
+        .cmd()
+        .args(["schema", "nonexistent", "--json"])
+        .assert()
+        .failure()
+        .code(2)
+        .stdout(predicate::str::is_empty());
+    let output = assert.get_output();
+    let stderr = std::str::from_utf8(&output.stderr).expect("stderr UTF-8");
+    let envelope = json_error_envelope(stderr);
+    assert_eq!(envelope["error"]["code"], "usage_error");
+}
+
+#[test]
+fn app_dry_run_json_reports_command_without_spawning() {
+    let env = TestEnv::new();
+    let fake_bin_dir = tempfile::tempdir().expect("create fake bin tempdir");
+    let fake_app = fake_bin_dir.path().join("taildrop-app");
+    fs::write(&fake_app, b"#!/bin/sh\nexit 0\n").expect("write fake taildrop-app");
+    #[cfg(unix)]
+    fs::set_permissions(&fake_app, fs::Permissions::from_mode(0o755))
+        .expect("chmod fake taildrop-app");
+
+    let assert = env
+        .cmd()
+        .env("PATH", fake_bin_dir.path())
+        .args(["app", "--dry-run", "--json"])
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+    let json = json_stdout(assert.get_output());
+    assert_eq!(json["action"], "app");
+    assert_eq!(json["dry_run"].as_bool(), Some(true));
+    assert_eq!(json["spawned"].as_bool(), Some(false));
+    assert!(json["pid"].is_null());
+    let binary = json["binary"].as_str().expect("binary string");
+    assert!(
+        binary.ends_with("taildrop-app"),
+        "unexpected app binary path: {binary:?}"
+    );
+    let command = json["command"].as_str().expect("command string");
+    assert!(
+        command.contains("taildrop-app"),
+        "unexpected app command line: {command:?}"
     );
 }

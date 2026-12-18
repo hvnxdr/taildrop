@@ -52,6 +52,8 @@ async fn main() {
         output,
         dry_run: cli.dry_run,
         non_interactive: cli.non_interactive,
+        standalone: cli.standalone,
+        socket: cli.socket.clone(),
     };
 
     let result: CliResult<()> = match cli.command {
@@ -67,6 +69,12 @@ async fn main() {
         Command::Uninstall(args) => commands::uninstall::run(&ctx, args).await,
         Command::Pair(args) => commands::pair::run(&ctx, args).await,
         Command::Completions { shell } => commands::completions::run(shell),
+        Command::Inbox(args) => commands::inbox::run(&ctx, args).await,
+        Command::Receive(args) => commands::receive::run(&ctx, args).await,
+        Command::History(args) => commands::history::run(&ctx, args).await,
+        Command::App(args) => commands::app::run(&ctx, args),
+        Command::Cli(args) => commands::introspect::run_cli_meta(&ctx, args),
+        Command::Schema(args) => commands::introspect::run_schema(&ctx, args),
     };
 
     if let Err(err) = result {

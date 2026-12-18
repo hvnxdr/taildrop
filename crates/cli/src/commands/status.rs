@@ -1,6 +1,7 @@
-//! `taildrop status`: local identity, Tailscale status, paths, and peer counts.
+//! `taildrop status`: local identity, Tailscale status, paths, peer counts, and daemon state.
 
 use serde_json::json;
+use taildrop_core::control::ControlClient;
 use taildrop_core::tailscale::discover_status;
 use taildrop_core::{AppConfig, DeviceIdentity, SavedPeersStore, TrustStore};
 
@@ -42,6 +43,20 @@ pub async fn run(ctx: &AppContext) -> CliResult<()> {
     let port = ctx.config.effective_port();
     let config_path = AppConfig::path(&ctx.config_dir);
 
+    let control_socket = ctx.control_socket_path();
+    let mut daemon_running = false;
+    let mut daemon_addr: Option<String> = None;
+    let mut pending_inbox: Option<usize> = None;
+
+    if !ctx.standalone
+        && let Ok(mut client) = ControlClient::connect(&control_socket).await
+        && let Ok(status) = client.status().await
+    {
+        daemon_running = true;
+        daemon_addr = Some(status.listen_addr.to_string());
+        pending_inbox = Some(status.pending_inbox);
+    }
+
     if ctx.output.is_json() || ctx.output.is_ndjson() {
         let payload = json!({
             "device_name": identity.name,
@@ -60,6 +75,10 @@ pub async fn run(ctx: &AppContext) -> CliResult<()> {
             "port": port,
             "saved_peers": saved_count,
             "trusted_peers": trusted_count,
+            "daemon_running": daemon_running,
+            "daemon_addr": daemon_addr.as_deref(),
+            "pending_inbox": pending_inbox,
+            "control_socket": control_socket.display().to_string(),
         });
         if ctx.output.is_json() {
             ctx.output.print_json(&payload)?;
@@ -94,6 +113,18 @@ pub async fn run(ctx: &AppContext) -> CliResult<()> {
     pairs.push(("Port", port.to_string()));
     pairs.push(("Saved Peers", saved_count.to_string()));
     pairs.push(("Trusted Peers", trusted_count.to_string()));
+    pairs.push(("Daemon Running", daemon_running.to_string()));
+    pairs.push((
+        "Daemon Address",
+        daemon_addr.unwrap_or_else(|| "-".to_string()),
+    ));
+    pairs.push((
+        "Pending Inbox",
+        pending_inbox
+            .map(|count| count.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+    ));
+    pairs.push(("Control Socket", control_socket.display().to_string()));
 
     ctx.output.print_kv(&pairs);
     Ok(())

@@ -1,5 +1,6 @@
 pub mod client;
 pub mod config;
+pub mod control;
 pub mod identity;
 pub mod known_peers;
 pub mod node;

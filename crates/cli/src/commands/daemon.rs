@@ -75,13 +75,31 @@ pub async fn run(ctx: &AppContext, args: DaemonArgs) -> CliResult<()> {
     .await
     .map_err(|err| CliError::general(err))?;
 
+    let control = if ctx.standalone {
+        None
+    } else if !cfg!(unix) && ctx.socket.is_none() {
+        None
+    } else {
+        let socket_path = ctx.control_socket_path();
+        let handle =
+            taildrop_core::control::start_control_server(node.clone(), socket_path.clone())
+                .await
+                .map_err(|err| CliError::general(err.context("failed to start control server")))?;
+        Some((handle, socket_path))
+    };
+
     let machine = ctx.output.is_ndjson() || ctx.output.is_json();
+    let control_suffix = control
+        .as_ref()
+        .map(|(_, path)| format!(", control: {}", path.display()))
+        .unwrap_or_default();
     let banner = format!(
-        "Taildrop daemon listening on http://{} (device: {}, downloads: {}, {})",
+        "Taildrop daemon listening on http://{} (device: {}, downloads: {}, {}{})",
         node.listen_addr,
         node.identity.name,
         node.download_dir.display(),
-        if auto_accept { "auto-accept" } else { "prompt" }
+        if auto_accept { "auto-accept" } else { "prompt" },
+        control_suffix
     );
     if !ctx.output.quiet() {
         if machine {
@@ -92,27 +110,58 @@ pub async fn run(ctx: &AppContext, args: DaemonArgs) -> CliResult<()> {
     }
 
     let mut rx = node.subscribe();
-    loop {
+    let shutdown_signal = async {
+        #[cfg(unix)]
+        {
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    };
+    tokio::pin!(shutdown_signal);
+
+    let result = loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut shutdown_signal => {
                 let message = "Shutting down Taildrop daemon.";
                 if machine {
                     ctx.output.status_line(message);
                 } else if !ctx.output.quiet() {
                     println!("\n{message}");
                 }
-                break;
+                break Ok(());
             }
             event = rx.recv() => {
                 match event {
-                    Ok(event) => emit_event(ctx, machine, event)?,
+                    Ok(event) => {
+                        if let Err(err) = emit_event(ctx, machine, event) {
+                            break Err(err);
+                        }
+                    }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Closed) => break Ok(()),
                 }
             }
         }
+    };
+
+    if let Some((handle, _)) = control {
+        handle.shutdown();
     }
-    Ok(())
+    result
 }
 
 fn emit_event(ctx: &AppContext, machine: bool, event: DropEvent) -> CliResult<()> {

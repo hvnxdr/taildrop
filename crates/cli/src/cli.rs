@@ -52,6 +52,14 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub dry_run: bool,
 
+    /// Bypass any running local daemon and run standalone.
+    #[arg(long, global = true)]
+    pub standalone: bool,
+
+    /// Override the local daemon control socket path.
+    #[arg(long, global = true, env = "TAILDROP_SOCKET")]
+    pub socket: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -126,6 +134,24 @@ pub enum Command {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
+
+    /// Inspect and act on pending incoming drops from the running daemon.
+    Inbox(InboxArgs),
+
+    /// Receive a single drop headlessly and exit (supports `--stdout` and `--output`).
+    Receive(ReceiveArgs),
+
+    /// Show recent sent and received drops from the running daemon.
+    History(HistoryArgs),
+
+    /// Launch the Taildrop desktop GUI (`taildrop-app`).
+    App(AppArgs),
+
+    /// Discover Taildrop CLI commands by intent.
+    Cli(CliMetaArgs),
+
+    /// Print machine-readable JSON schema for CLI commands.
+    Schema(SchemaArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -345,4 +371,91 @@ pub struct PairArgs {
     /// Do not print the QR code.
     #[arg(long)]
     pub no_qr: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct InboxArgs {
+    #[command(subcommand)]
+    pub command: Option<InboxCommand>,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum InboxCommand {
+    /// List pending incoming drops.
+    List,
+    /// Accept one or all pending incoming drops.
+    Accept {
+        /// Offer ID to accept (omit with --all).
+        offer_id: Option<String>,
+        /// Accept all pending incoming drops.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Reject one or all pending incoming drops.
+    Reject {
+        /// Offer ID to reject (omit with --all).
+        offer_id: Option<String>,
+        /// Reject all pending incoming drops.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Watch incoming drops in real time.
+    Watch,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ReceiveArgs {
+    /// Explicit bind address (defaults to your Tailscale IPv4 on --port).
+    #[arg(short, long)]
+    pub bind: Option<SocketAddr>,
+    /// Listening port (defaults to configured port).
+    #[arg(short, long)]
+    pub port: Option<u16>,
+    /// Destination path for the received file, text, or link.
+    #[arg(short, long, conflicts_with = "stdout")]
+    pub output: Option<PathBuf>,
+    /// Write received payload bytes directly to stdout.
+    #[arg(long, conflicts_with = "output")]
+    pub stdout: bool,
+    /// Seconds to wait for a drop to arrive.
+    #[arg(long, default_value_t = 300)]
+    pub timeout: u64,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct HistoryArgs {
+    /// Maximum number of history entries to show.
+    #[arg(short = 'n', long, default_value_t = 20)]
+    pub limit: usize,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct AppArgs {
+    /// Start the desktop app minimized in the system tray.
+    #[arg(long)]
+    pub background: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct CliMetaArgs {
+    #[command(subcommand)]
+    pub command: CliMetaCommand,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum CliMetaCommand {
+    /// Search Taildrop CLI commands by intent.
+    Search {
+        /// Search terms describing what you want to do.
+        query: Vec<String>,
+        /// Maximum number of results to return.
+        #[arg(short = 'n', long, default_value_t = 5)]
+        limit: usize,
+    },
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct SchemaArgs {
+    /// Command path to describe (omit for the full CLI tree).
+    pub command: Vec<String>,
 }
