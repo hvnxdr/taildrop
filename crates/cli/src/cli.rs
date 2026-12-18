@@ -317,8 +317,11 @@ pub enum ServiceCommand {
         /// Require explicit approval instead of auto-accepting incoming drops.
         #[arg(long)]
         prompt: bool,
+        /// Don't start the Taildrop tray icon (`taildrop-app --background`) at login.
+        #[arg(long)]
+        no_tray: bool,
     },
-    /// Remove the user-level background daemon service.
+    /// Remove the user-level background daemon service and its tray autostart.
     Uninstall,
     /// Start the background daemon service.
     Start,

@@ -30,3 +30,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 tear-pbt.workspace = true
+tempfile = "3"

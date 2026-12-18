@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod backend;
 mod open_file;
 #[cfg(test)]
 mod props;

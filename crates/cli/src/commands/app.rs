@@ -116,7 +116,7 @@ fn emit_result(
     Ok(())
 }
 
-fn locate_app_binary() -> Option<PathBuf> {
+pub(crate) fn locate_app_binary() -> Option<PathBuf> {
     let file_name = format!("{APP_BINARY}{}", std::env::consts::EXE_SUFFIX);
 
     if let Ok(exe) = std::env::current_exe()

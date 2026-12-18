@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
@@ -9,7 +9,9 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::node::{DropRecord, TaildropNode};
-use crate::protocol::{DropEvent, OfferRequest, OfferStatus, PeerStatus, TransferProgress};
+use crate::protocol::{
+    DropEvent, OfferRequest, OfferResponse, OfferStatus, PeerStatus, TransferProgress,
+};
 
 #[cfg(unix)]
 use anyhow::Context;
@@ -67,6 +69,9 @@ pub struct DaemonStatus {
     pub pending_inbox: usize,
     pub history_count: usize,
     pub peer_count: usize,
+    /// This device's Tailscale IPv4 address, when the daemon can see one.
+    #[serde(default)]
+    pub tailscale_ip: Option<Ipv4Addr>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -98,6 +103,42 @@ pub enum ControlEvent {
     OutgoingTransferCompleted {
         offer_id: Uuid,
     },
+    /// The daemon dropped `skipped` events for this subscriber; re-read records to resync.
+    Lagged {
+        skipped: u64,
+    },
+}
+
+impl ControlEvent {
+    /// The node event this control event mirrors. `None` for `PeersUpdated` (the control
+    /// stream only carries a count) and `Lagged` (a stream condition, not a node event).
+    pub fn into_drop_event(self) -> Option<DropEvent> {
+        Some(match self {
+            ControlEvent::PeersUpdated { .. } | ControlEvent::Lagged { .. } => return None,
+            ControlEvent::OfferReceived { offer } => DropEvent::OfferReceived(offer),
+            ControlEvent::OfferAutoAccepted { offer } => DropEvent::OfferAutoAccepted(offer),
+            ControlEvent::OfferStatusChanged { offer_id, status } => {
+                DropEvent::OfferStatusChanged { offer_id, status }
+            }
+            ControlEvent::TransferProgress(progress) => DropEvent::TransferProgress(progress),
+            ControlEvent::TransferCompleted {
+                offer_id,
+                saved_paths,
+            } => DropEvent::TransferCompleted {
+                offer_id,
+                saved_paths,
+            },
+            ControlEvent::TransferFailed { offer_id, error } => {
+                DropEvent::TransferFailed { offer_id, error }
+            }
+            ControlEvent::OutgoingTransferProgress(progress) => {
+                DropEvent::OutgoingTransferProgress(progress)
+            }
+            ControlEvent::OutgoingTransferCompleted { offer_id } => {
+                DropEvent::OutgoingTransferCompleted { offer_id }
+            }
+        })
+    }
 }
 
 impl From<DropEvent> for ControlEvent {
@@ -152,6 +193,26 @@ pub enum ControlRequest {
         limit: Option<usize>,
     },
     SubscribeEvents,
+    AddPeer {
+        target: String,
+    },
+    SendFiles {
+        peer_addr: SocketAddr,
+        peer_name: String,
+        paths: Vec<PathBuf>,
+    },
+    SendLink {
+        peer_addr: SocketAddr,
+        peer_name: String,
+        url: String,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    SendText {
+        peer_addr: SocketAddr,
+        peer_name: String,
+        text: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -340,7 +401,12 @@ async fn handle_control_connection(node: TaildropNode, stream: UnixStream) {
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        let event = ControlEvent::Lagged { skipped };
+                        if write_control_event(&mut writer, &event).await.is_err() {
+                            break;
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -375,6 +441,7 @@ async fn handle_control_request(node: &TaildropNode, request: ControlRequest) ->
                 pending_inbox: node.pending_incoming().await.len(),
                 history_count: node.records().await.len(),
                 peer_count: node.peers().await.len(),
+                tailscale_ip: node.tailscale_ip().await,
             };
             Ok(serde_json::to_value(status)?)
         }
@@ -405,6 +472,31 @@ async fn handle_control_request(node: &TaildropNode, request: ControlRequest) ->
             }
             Ok(serde_json::to_value(history)?)
         }
+        ControlRequest::AddPeer { target } => {
+            Ok(serde_json::to_value(node.add_manual_peer(&target).await?)?)
+        }
+        ControlRequest::SendFiles {
+            peer_addr,
+            peer_name,
+            paths,
+        } => Ok(serde_json::to_value(
+            node.send_files(peer_addr, peer_name, paths).await?,
+        )?),
+        ControlRequest::SendLink {
+            peer_addr,
+            peer_name,
+            url,
+            title,
+        } => Ok(serde_json::to_value(
+            node.send_link(peer_addr, peer_name, url, title).await?,
+        )?),
+        ControlRequest::SendText {
+            peer_addr,
+            peer_name,
+            text,
+        } => Ok(serde_json::to_value(
+            node.send_text(peer_addr, peer_name, text).await?,
+        )?),
         ControlRequest::SubscribeEvents => Err(anyhow!(
             "subscribe_events must be handled as an event stream"
         )),
@@ -508,6 +600,57 @@ impl ControlClient {
         self.request(ControlRequest::ListHistory { limit }).await
     }
 
+    pub async fn add_peer(&mut self, target: &str) -> Result<PeerStatus> {
+        self.request(ControlRequest::AddPeer {
+            target: target.to_string(),
+        })
+        .await
+    }
+
+    pub async fn send_files(
+        &mut self,
+        peer_addr: SocketAddr,
+        peer_name: String,
+        paths: Vec<PathBuf>,
+    ) -> Result<OfferResponse> {
+        self.request(ControlRequest::SendFiles {
+            peer_addr,
+            peer_name,
+            paths,
+        })
+        .await
+    }
+
+    pub async fn send_link(
+        &mut self,
+        peer_addr: SocketAddr,
+        peer_name: String,
+        url: String,
+        title: Option<String>,
+    ) -> Result<OfferResponse> {
+        self.request(ControlRequest::SendLink {
+            peer_addr,
+            peer_name,
+            url,
+            title,
+        })
+        .await
+    }
+
+    pub async fn send_text(
+        &mut self,
+        peer_addr: SocketAddr,
+        peer_name: String,
+        text: String,
+    ) -> Result<OfferResponse> {
+        self.request(ControlRequest::SendText {
+            peer_addr,
+            peer_name,
+            text,
+        })
+        .await
+    }
+
     pub async fn subscribe_events(mut self) -> Result<ControlEventStream> {
         let mut line = serde_json::to_string(&ControlRequest::SubscribeEvents)?;
         line.push('\n');
@@ -575,6 +718,38 @@ impl ControlClient {
     }
 
     pub async fn list_history(&mut self, _limit: Option<usize>) -> Result<Vec<DropRecord>> {
+        Err(unsupported_control_error())
+    }
+
+    pub async fn add_peer(&mut self, _target: &str) -> Result<PeerStatus> {
+        Err(unsupported_control_error())
+    }
+
+    pub async fn send_files(
+        &mut self,
+        _peer_addr: SocketAddr,
+        _peer_name: String,
+        _paths: Vec<PathBuf>,
+    ) -> Result<OfferResponse> {
+        Err(unsupported_control_error())
+    }
+
+    pub async fn send_link(
+        &mut self,
+        _peer_addr: SocketAddr,
+        _peer_name: String,
+        _url: String,
+        _title: Option<String>,
+    ) -> Result<OfferResponse> {
+        Err(unsupported_control_error())
+    }
+
+    pub async fn send_text(
+        &mut self,
+        _peer_addr: SocketAddr,
+        _peer_name: String,
+        _text: String,
+    ) -> Result<OfferResponse> {
         Err(unsupported_control_error())
     }
 
@@ -785,6 +960,97 @@ mod tests {
         assert_eq!(client.status().await.unwrap().device_name, "restart");
         handle.shutdown();
         assert!(!socket_path.exists());
+    }
+
+    #[tokio::test]
+    async fn control_client_adds_peers_and_sends_through_the_daemon() {
+        let tmp_daemon = tempfile::tempdir().unwrap();
+        let tmp_receiver = tempfile::tempdir().unwrap();
+        let daemon = spawn_test_node("daemon", true, tmp_daemon.path().to_path_buf()).await;
+        let receiver = spawn_test_node("receiver", true, tmp_receiver.path().to_path_buf()).await;
+
+        let socket_path = tmp_daemon.path().join("control.sock");
+        let handle = start_control_server(daemon.clone(), socket_path.clone())
+            .await
+            .unwrap();
+        let mut client = ControlClient::connect(&socket_path).await.unwrap();
+
+        let added = client
+            .add_peer(&receiver.listen_addr.to_string())
+            .await
+            .unwrap();
+        assert_eq!(added.addr, receiver.listen_addr);
+        assert!(
+            daemon
+                .peers()
+                .await
+                .iter()
+                .any(|p| p.addr == receiver.listen_addr)
+        );
+
+        let text = client
+            .send_text(receiver.listen_addr, "receiver".into(), "hi".into())
+            .await
+            .unwrap();
+        assert_eq!(text.status, OfferStatus::Accepted);
+        let link = client
+            .send_link(
+                receiver.listen_addr,
+                "receiver".into(),
+                "https://example.com".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(link.status, OfferStatus::Accepted);
+
+        let file = tmp_daemon.path().join("note.txt");
+        std::fs::write(&file, b"payload").unwrap();
+        let files = client
+            .send_files(receiver.listen_addr, "receiver".into(), vec![file])
+            .await
+            .unwrap();
+        assert_eq!(files.status, OfferStatus::Accepted);
+        assert!(
+            client
+                .send_files(
+                    receiver.listen_addr,
+                    "receiver".into(),
+                    vec![tmp_daemon.path().join("missing.txt")],
+                )
+                .await
+                .is_err()
+        );
+
+        let history = client.list_history(None).await.unwrap();
+        for id in [text.offer_id, link.offer_id, files.offer_id] {
+            assert!(history.iter().any(|r| r.offer_id == id));
+        }
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn control_events_map_back_to_drop_events() {
+        let offer_id = Uuid::new_v4();
+        assert!(matches!(
+            ControlEvent::OfferStatusChanged {
+                offer_id,
+                status: OfferStatus::Accepted
+            }
+            .into_drop_event(),
+            Some(DropEvent::OfferStatusChanged { offer_id: id, status: OfferStatus::Accepted }) if id == offer_id
+        ));
+        assert!(
+            ControlEvent::Lagged { skipped: 3 }
+                .into_drop_event()
+                .is_none()
+        );
+        assert!(
+            ControlEvent::PeersUpdated { count: 1 }
+                .into_drop_event()
+                .is_none()
+        );
     }
 
     #[test]
