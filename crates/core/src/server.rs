@@ -9,6 +9,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::StreamExt;
 use reqwest::Client;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
@@ -23,12 +24,14 @@ use crate::client::{PORT_HEADER, pull_offer_files};
 use crate::identity::{DeviceIdentity, TrustPolicy, TrustStore};
 use crate::protocol::{
     DeviceInfo, DropEvent, GossipPeer, OfferPayload, OfferRequest, OfferResponse, OfferStatus,
+    TransferProgress,
 };
 
 #[derive(Clone)]
 pub struct OutgoingFile {
     pub path: PathBuf,
     pub size: u64,
+    pub file_name: String,
 }
 
 #[derive(Clone)]
@@ -40,6 +43,10 @@ pub struct ServerState {
     pub auto_accept_default: bool,
     pub trust_store: Arc<RwLock<TrustStore>>,
     pub outgoing_files: Arc<RwLock<HashMap<(Uuid, String), OutgoingFile>>>,
+    /// Remaining file_ids per outgoing offer that have not been fully served yet.
+    pub outgoing_remaining: Arc<RwLock<HashMap<Uuid, HashSet<String>>>>,
+    /// Outgoing offers already marked completed, so the completed event fires at most once.
+    pub completed_outgoing: Arc<RwLock<HashSet<Uuid>>>,
     pub pending_incoming: Arc<RwLock<HashMap<Uuid, OfferRequest>>>,
     pub pending_outgoing: Arc<RwLock<Vec<OfferRequest>>>,
     /// Peers this node knows about, served over `GET /v1/peers` for peer gossip.
@@ -51,6 +58,36 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    pub async fn mark_outgoing_completed(&self, offer_id: Uuid) {
+        let newly_inserted = self.completed_outgoing.write().await.insert(offer_id);
+        self.outgoing_remaining.write().await.remove(&offer_id);
+        if newly_inserted {
+            let _ = self
+                .events
+                .send(DropEvent::OutgoingTransferCompleted { offer_id });
+        }
+    }
+
+    async fn mark_outgoing_file_served(&self, offer_id: Uuid, file_id: &str) {
+        let became_empty = {
+            let mut remaining = self.outgoing_remaining.write().await;
+            match remaining.get_mut(&offer_id) {
+                Some(files) => {
+                    files.remove(file_id);
+                    files.is_empty()
+                }
+                None => false,
+            }
+        };
+        if became_empty {
+            let state = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                state.mark_outgoing_completed(offer_id).await;
+            });
+        }
+    }
+
     pub fn spawn_pull(&self, offer: OfferRequest) {
         let client = self.http_client.clone();
         let download_dir = self.download_dir.clone();
@@ -80,6 +117,10 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/v1/info", get(handle_info))
         .route("/v1/peers", get(handle_peers))
         .route("/v1/offer", post(handle_offer))
+        .route(
+            "/v1/transfers/{offer_id}/complete",
+            post(handle_transfer_complete),
+        )
         .route("/v1/transfers/{offer_id}/{file_id}", get(handle_transfer))
         .route("/v1/pending", get(handle_pending))
         .with_state(state)
@@ -211,6 +252,14 @@ async fn handle_offer(
     }
 }
 
+async fn handle_transfer_complete(
+    State(state): State<ServerState>,
+    AxumPath(offer_id): AxumPath<Uuid>,
+) -> StatusCode {
+    state.mark_outgoing_completed(offer_id).await;
+    StatusCode::NO_CONTENT
+}
+
 async fn handle_transfer(
     State(state): State<ServerState>,
     AxumPath((offer_id, file_id)): AxumPath<(Uuid, String)>,
@@ -218,7 +267,7 @@ async fn handle_transfer(
 ) -> Response {
     let entry = {
         let map = state.outgoing_files.read().await;
-        map.get(&(offer_id, file_id)).cloned()
+        map.get(&(offer_id, file_id.clone())).cloned()
     };
     let Some(entry) = entry else {
         return (StatusCode::NOT_FOUND, "transfer not found").into_response();
@@ -241,42 +290,95 @@ async fn handle_transfer(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| parse_byte_range(s, total));
 
-    if let Some((start, end)) = range_header {
-        if start >= total || start > end {
-            return (
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                [(header::CONTENT_RANGE, format!("bytes */{total}"))],
+    let (start, len, status, content_range) = match range_header {
+        Some((start, end)) => {
+            if start >= total || start > end {
+                return (
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [(header::CONTENT_RANGE, format!("bytes */{total}"))],
+                )
+                    .into_response();
+            }
+            if file.seek(SeekFrom::Start(start)).await.is_err() {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "seek failed").into_response();
+            }
+            let len = end - start + 1;
+            (
+                start,
+                len,
+                StatusCode::PARTIAL_CONTENT,
+                Some(format!("bytes {start}-{end}/{total}")),
             )
-                .into_response();
         }
-        if file.seek(SeekFrom::Start(start)).await.is_err() {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "seek failed").into_response();
-        }
-        let len = end - start + 1;
-        let stream = ReaderStream::new(file.take(len));
-        let body = Body::from_stream(stream);
-        Response::builder()
-            .status(StatusCode::PARTIAL_CONTENT)
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, len.to_string())
-            .header(
-                header::CONTENT_RANGE,
-                format!("bytes {start}-{end}/{total}"),
-            )
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .body(body)
-            .unwrap()
-    } else {
-        let stream = ReaderStream::new(file);
-        let body = Body::from_stream(stream);
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, total.to_string())
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .body(body)
-            .unwrap()
+        None => (0, total, StatusCode::OK, None),
+    };
+
+    if total == 0 {
+        let _ = state.events.send(DropEvent::OutgoingTransferProgress(
+            TransferProgress {
+                offer_id,
+                file_name: entry.file_name.clone(),
+                transferred_bytes: 0,
+                total_bytes: 0,
+            },
+        ));
+        state.mark_outgoing_file_served(offer_id, &file_id).await;
     }
+
+    let stream_state = state.clone();
+    let stream_file_id = file_id;
+    let stream_file_name = entry.file_name;
+    let tracked = futures_util::stream::unfold(
+        (
+            ReaderStream::new(file.take(len)),
+            start,
+            0u64,
+            total == 0,
+        ),
+        move |(mut reader, mut served, mut last_emitted, finished)| {
+            let state = stream_state.clone();
+            let file_id = stream_file_id.clone();
+            let file_name = stream_file_name.clone();
+            async move {
+                if finished {
+                    return None;
+                }
+                match reader.next().await {
+                    Some(Ok(chunk)) => {
+                        served += chunk.len() as u64;
+                        if served >= total || served.saturating_sub(last_emitted) >= 64 * 1024 {
+                            last_emitted = served;
+                            let _ = state.events.send(DropEvent::OutgoingTransferProgress(
+                                TransferProgress {
+                                    offer_id,
+                                    file_name: file_name.clone(),
+                                    transferred_bytes: served,
+                                    total_bytes: total,
+                                },
+                            ));
+                        }
+                        let done = served >= total;
+                        if done {
+                            state.mark_outgoing_file_served(offer_id, &file_id).await;
+                        }
+                        Some((Ok(chunk), (reader, served, last_emitted, done)))
+                    }
+                    Some(Err(err)) => Some((Err(err), (reader, served, last_emitted, true))),
+                    None => None,
+                }
+            }
+        },
+    );
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .header(header::CONTENT_TYPE, "application/octet-stream");
+    if let Some(content_range) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, content_range);
+    }
+    builder.body(Body::from_stream(tracked)).unwrap()
 }
 
 async fn handle_pending(State(state): State<ServerState>) -> Json<Vec<OfferRequest>> {

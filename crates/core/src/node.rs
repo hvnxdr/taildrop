@@ -165,6 +165,8 @@ impl TaildropNode {
             auto_accept_default: config.auto_accept_default,
             trust_store: Arc::new(RwLock::new(trust_store)),
             outgoing_files: Arc::new(RwLock::new(HashMap::new())),
+            outgoing_remaining: Arc::new(RwLock::new(HashMap::new())),
+            completed_outgoing: Arc::new(RwLock::new(HashSet::new())),
             pending_incoming: Arc::new(RwLock::new(HashMap::new())),
             pending_outgoing: Arc::new(RwLock::new(Vec::new())),
             gossip_peers: Arc::new(RwLock::new(Vec::new())),
@@ -280,6 +282,23 @@ impl TaildropNode {
                     DropEvent::TransferFailed { offer_id, error } => {
                         if let Some(rec) = list.iter_mut().find(|r| r.offer_id == offer_id) {
                             rec.status = DropStatus::Failed(error);
+                        }
+                    }
+                    DropEvent::OutgoingTransferProgress(p) => {
+                        if let Some(rec) = list.iter_mut().find(|r| {
+                            r.offer_id == p.offer_id && r.direction == DropDirection::Outgoing
+                        }) {
+                            rec.status = DropStatus::Transferring {
+                                transferred: p.transferred_bytes,
+                                total: p.total_bytes,
+                            };
+                        }
+                    }
+                    DropEvent::OutgoingTransferCompleted { offer_id } => {
+                        if let Some(rec) = list.iter_mut().find(|r| {
+                            r.offer_id == offer_id && r.direction == DropDirection::Outgoing
+                        }) {
+                            rec.status = DropStatus::Completed;
                         }
                     }
                     DropEvent::PeersUpdated(_) => {}
@@ -752,13 +771,34 @@ impl TaildropNode {
         peer_name: String,
         paths: Vec<PathBuf>,
     ) -> Result<OfferResponse> {
-        if paths.is_empty() {
+        let items = paths
+            .into_iter()
+            .map(|path| {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                (path, name)
+            })
+            .collect();
+        self.send_files_named(peer_addr, peer_name, items).await
+    }
+
+    pub async fn send_files_named(
+        &self,
+        peer_addr: SocketAddr,
+        peer_name: String,
+        items: Vec<(PathBuf, String)>,
+    ) -> Result<OfferResponse> {
+        if items.is_empty() {
             return Err(anyhow!("no files provided"));
         }
-        let mut metas = Vec::with_capacity(paths.len());
-        let mut prepared = Vec::with_capacity(paths.len());
+        let mut metas = Vec::with_capacity(items.len());
+        let mut prepared = Vec::with_capacity(items.len());
+        let mut remaining = HashSet::with_capacity(items.len());
 
-        for path in paths {
+        for (path, file_name) in items {
             let meta = fs::metadata(&path)
                 .await
                 .with_context(|| format!("cannot read file {}", path.display()))?;
@@ -766,23 +806,20 @@ impl TaildropNode {
                 return Err(anyhow!("{} is not a regular file", path.display()));
             }
             let file_id = Uuid::new_v4().to_string();
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file")
-                .to_string();
             let sha256 = hash_file(&path).await.ok();
             metas.push(FileMeta {
                 id: file_id.clone(),
-                name,
+                name: file_name.clone(),
                 size: meta.len(),
                 sha256,
             });
+            remaining.insert(file_id.clone());
             prepared.push((
                 file_id,
                 OutgoingFile {
                     path,
                     size: meta.len(),
+                    file_name,
                 },
             ));
         }
@@ -796,6 +833,11 @@ impl TaildropNode {
                 map.insert((offer.offer_id, fid), entry);
             }
         }
+        self.server_state
+            .outgoing_remaining
+            .write()
+            .await
+            .insert(offer.offer_id, remaining);
 
         self.dispatch_offer(peer_addr, peer_name, offer).await
     }
@@ -1182,6 +1224,35 @@ mod tests {
         assert_eq!(saved_paths.len(), 1);
         let downloaded = fs::read(&saved_paths[0]).await.unwrap();
         assert_eq!(downloaded, payload_bytes);
+    }
+
+    #[tokio::test]
+    async fn sender_receives_outgoing_transfer_completed() {
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tmp_b = tempfile::tempdir().unwrap();
+        let node_a = spawn_test_node("alpha", true, tmp_a.path().to_path_buf()).await;
+        let node_b = spawn_test_node("beta", true, tmp_b.path().to_path_buf()).await;
+
+        let mut rx_a = node_a.subscribe();
+        let src_file = tmp_a.path().join("outgoing-complete.bin");
+        fs::write(&src_file, vec![7u8; 128 * 1024]).await.unwrap();
+
+        let resp = node_a
+            .send_files(node_b.listen_addr, "beta".into(), vec![src_file])
+            .await
+            .unwrap();
+        assert_eq!(resp.status, OfferStatus::Accepted);
+
+        let completed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(DropEvent::OutgoingTransferCompleted { offer_id }) = rx_a.recv().await {
+                    return offer_id;
+                }
+            }
+        })
+        .await
+        .expect("sender should observe outgoing transfer completion");
+        assert_eq!(completed, resp.offer_id);
     }
 
     #[tokio::test]

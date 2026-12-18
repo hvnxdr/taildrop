@@ -300,6 +300,8 @@ fn range_server() -> &'static RangeServer {
             auto_accept_default: false,
             trust_store: Arc::new(RwLock::new(TrustStore::in_memory())),
             outgoing_files: Default::default(),
+            outgoing_remaining: Default::default(),
+            completed_outgoing: Default::default(),
             pending_incoming: Default::default(),
             pending_outgoing: Default::default(),
             gossip_peers: Default::default(),
@@ -343,6 +345,7 @@ fn served_ranges_carry_exactly_the_named_bytes() {
                 OutgoingFile {
                     path,
                     size: data.len() as u64,
+                    file_name: "f".into(),
                 },
             );
             let url = format!("http://{}/v1/transfers/{offer_id}/f", srv.addr);

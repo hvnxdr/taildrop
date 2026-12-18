@@ -204,9 +204,13 @@ pub enum DropEvent {
         status: OfferStatus,
     },
     TransferProgress(TransferProgress),
+    OutgoingTransferProgress(TransferProgress),
     TransferCompleted {
         offer_id: Uuid,
         saved_paths: Vec<PathBuf>,
+    },
+    OutgoingTransferCompleted {
+        offer_id: Uuid,
     },
     TransferFailed {
         offer_id: Uuid,

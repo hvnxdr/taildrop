@@ -28,7 +28,7 @@ curl -fsSL https://github.com/hvnxdr/taildrop/releases/latest/download/install.s
 | Path | Description |
 | --- | --- |
 | `crates/core` | `taildrop-core`: device identity and trust store, signed offer protocol, HTTP server/client with Range resume, Tailscale peer discovery, and the `TaildropNode` API. |
-| `crates/cli` | `taildrop` binary: `info`, `peers`, `daemon`, and `send` subcommands. |
+| `crates/cli` | `taildrop` binary: `status`, `peers`, `trust`, `config`, `send`, `daemon`, and `completions` subcommands with JSON/NDJSON/plain output, `--dry-run`, and stdin piping. |
 | `crates/app` | Rune GUI (`taildrop-app`) for Linux, macOS, Windows, and Android (`cdylib`). |
 | `android/` | Android manifest, `TaildropActivity`, and `TaildropForegroundService`. |
 | `scripts/` | Zero-Gradle Android APK builder (`scripts/build-android.sh`). |
@@ -61,10 +61,20 @@ Once installed (`cargo install --path crates/cli`), the binary is simply `taildr
 
 ### CLI reference
 
-- `taildrop info` — print device name, ID, OS, Tailscale status, and download directory.
-- `taildrop peers [--port <port>]` — list Tailscale peers and probe which ones are ready (`READY`) on the given port (default `7331`).
-- `taildrop daemon [--bind <addr:port>] [--port <port>] [--download-dir <dir>] [--prompt]` — run the receiver daemon. Binds to your Tailscale IPv4 on port `7331` by default, auto-accepts incoming drops unless `--prompt` is passed, and saves files to `~/Downloads/Taildrop`.
-- `taildrop send <target> [items...] [--text <message>] [--port <port>]` — send files, a URL, or text to a peer hostname, Tailscale DNS name, or `ip[:port]`.
+- `taildrop status` — show device name, ID, OS, Tailscale status, effective settings, peer counts, and download directory.
+- `taildrop peers [list] [--port <port>] [--ready] [--online]` — list discovered and saved peers and probe which ones are ready (`READY`). `taildrop peers add <target>`, `taildrop peers remove <target>`, and `taildrop peers probe <target>` manage and probe saved peer endpoints.
+- `taildrop trust [list|set <peer> <auto-accept|prompt|block>|remove <device-id>]` — list or manage per-device trust policies.
+- `taildrop config [list|get <key>|set <key> <value>|unset <key>|path]` — inspect or change persistent settings such as `port`, `download_dir`, `auto_accept`, `default_peer`, `cli.format`, and `cli.color`.
+- `taildrop send [target] [items...] [--text <message>] [--url <url>] [--title <title>] [--filename <name>] [--port <port>] [--no-wait] [--timeout <secs>]` — send files, a link, text, or piped stdin to a peer hostname, Tailscale DNS name, or `ip[:port]`. The target falls back to your configured `default_peer`; a single `http(s)://` item or `--url` sends a link, and stdin can be piped as text (or as a file named with `--filename`, also used automatically for non-UTF-8 data). `--no-wait` returns without waiting for the receiver to finish downloading.
+- `taildrop daemon [--bind <addr:port>] [--port <port>] [--download-dir <dir>] [--prompt|--auto-accept]` — run the receiver daemon (alias `serve`). Binds to your Tailscale IPv4 on port `7331` by default, follows the configured auto-accept setting unless overridden, and saves files to `~/Downloads/Taildrop`.
+- `taildrop service [install [--port <port>] [--download-dir <dir>] [--prompt]|uninstall|start|stop|restart|status|logs [-f] [-n <lines>]]` — manage the user-level background daemon service (`systemd --user` on Linux, LaunchAgent on macOS).
+- `taildrop doctor [--fix]` — run local diagnostics (identity, config, Tailscale, and service) and optionally repair issues.
+- `taildrop update [--check] [--version <tag>]` — check for or install Taildrop updates from GitHub Releases, replacing the installed binaries in place.
+- `taildrop uninstall [--purge]` — remove installed binaries, desktop entry, icon, and background service. `--purge` also removes your identity and configuration directory.
+- `taildrop pair [--port <port>] [--no-qr]` — print pairing details and a scannable Unicode QR code for this device. Plain output prints just `ip:port`, so `addr=$(taildrop pair)` works in scripts.
+- `taildrop completions <shell>` — print shell completion scripts for bash, zsh, fish, PowerShell, or Elvish.
+
+Global options include `--json` / `--format table|json|ndjson|plain` for machine-readable output, `--dry-run` to resolve the target and validate inputs without sending, `--config-dir <dir>`, `--quiet`, `--verbose`, `--no-color`, and `--non-interactive` (alias `--yes`). `taildrop send` in plain format prints only the offer ID, so it can be captured in scripts (`id=$(taildrop send phone photo.jpg)`); `taildrop daemon --format ndjson` emits one JSON event per line on stdout.
 
 Identity is stored in `~/.config/taildrop/identity.json` (platform config dir on other OSes).
 

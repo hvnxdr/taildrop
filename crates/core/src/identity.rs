@@ -184,6 +184,25 @@ impl TrustStore {
         self.save()
     }
 
+    pub fn list(&self) -> Vec<TrustedPeer> {
+        let mut peers: Vec<TrustedPeer> = self.peers.values().cloned().collect();
+        peers.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.device_id.cmp(&b.device_id))
+        });
+        peers
+    }
+
+    pub fn remove_peer(&mut self, device_id: &str) -> Result<bool> {
+        let removed = self.peers.remove(device_id).is_some();
+        if removed {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+
     fn save(&self) -> Result<()> {
         if let Some(path) = &self.path {
             let json = serde_json::to_string_pretty(self)?;
@@ -282,5 +301,43 @@ mod tests {
         assert_eq!(a.device_id, b.device_id);
         assert_eq!(a.public_key_b64(), b.public_key_b64());
         assert_eq!(b.name, "alpha");
+    }
+
+    fn trusted_peer(device_id: &str, name: &str) -> TrustedPeer {
+        TrustedPeer {
+            device_id: device_id.into(),
+            name: name.into(),
+            public_key_b64: String::new(),
+            policy: TrustPolicy::AutoAccept,
+        }
+    }
+
+    #[test]
+    fn trust_store_list_is_sorted_by_name_then_device_id() {
+        let mut store = TrustStore::in_memory();
+        store.set_peer(trusted_peer("d3", "zeta")).unwrap();
+        store.set_peer(trusted_peer("d2", "alpha")).unwrap();
+        store.set_peer(trusted_peer("d1", "Alpha")).unwrap();
+        store.set_peer(trusted_peer("d0", "beta")).unwrap();
+
+        let ids: Vec<String> = store.list().into_iter().map(|p| p.device_id).collect();
+        assert_eq!(ids, vec!["d1", "d2", "d0", "d3"]);
+    }
+
+    #[test]
+    fn trust_store_remove_peer_removes_and_persists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = TrustStore::load_or_create(tmp.path()).unwrap();
+        store.set_peer(trusted_peer("peer-a", "alpha")).unwrap();
+        store.set_peer(trusted_peer("peer-b", "beta")).unwrap();
+
+        assert!(store.remove_peer("peer-a").unwrap());
+        assert!(!store.remove_peer("peer-a").unwrap());
+        assert!(!store.remove_peer("missing").unwrap());
+        assert_eq!(store.list().len(), 1);
+
+        let reloaded = TrustStore::load_or_create(tmp.path()).unwrap();
+        let ids: Vec<String> = reloaded.list().into_iter().map(|p| p.device_id).collect();
+        assert_eq!(ids, vec!["peer-b"]);
     }
 }

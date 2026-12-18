@@ -65,6 +65,7 @@ pub(crate) enum PendingShare {
         count: usize,
     },
     Files {
+        #[allow(dead_code)]
         id: Uuid,
         paths: Vec<PathBuf>,
         summary: String,
@@ -129,13 +130,7 @@ impl Notice {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AvailableUpdate {
-    pub(crate) version: String,
-    pub(crate) download_url: String,
-    pub(crate) size_bytes: Option<u64>,
-    pub(crate) notes: Option<String>,
-}
+pub(crate) use taildrop_core::updater::AvailableUpdate;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UpdateDownload {
@@ -372,8 +367,11 @@ fn event_offer_id(event: &DropEvent) -> Option<Uuid> {
     match event {
         DropEvent::OfferStatusChanged { offer_id, .. }
         | DropEvent::TransferCompleted { offer_id, .. }
-        | DropEvent::TransferFailed { offer_id, .. } => Some(*offer_id),
-        DropEvent::TransferProgress(progress) => Some(progress.offer_id),
+        | DropEvent::TransferFailed { offer_id, .. }
+        | DropEvent::OutgoingTransferCompleted { offer_id } => Some(*offer_id),
+        DropEvent::TransferProgress(progress) | DropEvent::OutgoingTransferProgress(progress) => {
+            Some(progress.offer_id)
+        }
         DropEvent::OfferReceived(_) | DropEvent::OfferAutoAccepted(_) | DropEvent::PeersUpdated(_) => {
             None
         }
@@ -396,7 +394,7 @@ fn update_record(record: &mut DropRecord, event: &DropEvent) {
                 OfferStatus::Rejected => DropStatus::Rejected,
             };
         }
-        DropEvent::TransferProgress(progress) => {
+        DropEvent::TransferProgress(progress) | DropEvent::OutgoingTransferProgress(progress) => {
             record.status = DropStatus::Transferring {
                 transferred: progress.transferred_bytes,
                 total: progress.total_bytes,
@@ -405,6 +403,9 @@ fn update_record(record: &mut DropRecord, event: &DropEvent) {
         DropEvent::TransferCompleted { saved_paths, .. } => {
             record.status = DropStatus::Completed;
             record.saved_paths = saved_paths.clone();
+        }
+        DropEvent::OutgoingTransferCompleted { .. } => {
+            record.status = DropStatus::Completed;
         }
         DropEvent::TransferFailed { error, .. } => {
             record.status = DropStatus::Failed(error.clone());

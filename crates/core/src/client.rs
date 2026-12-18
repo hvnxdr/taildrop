@@ -12,7 +12,7 @@ use tokio::sync::broadcast;
 
 use crate::protocol::{
     DeviceInfo, DropEvent, FileMeta, GossipPeer, OfferPayload, OfferRequest, OfferResponse,
-    TransferProgress,
+    OfferStatus, TransferProgress,
 };
 
 /// Request header carrying the sender's own listen port, so a peer that receives a probe
@@ -85,6 +85,13 @@ pub async fn send_offer(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
+        // A blocked sender gets a structured rejection body (HTTP 403). Surface it as
+        // an `OfferResponse` so callers can report offer_rejected instead of unreachable.
+        if let Ok(rejected) = serde_json::from_str::<OfferResponse>(&body)
+            && rejected.status == OfferStatus::Rejected
+        {
+            return Ok(rejected);
+        }
         return Err(anyhow!("peer {addr} rejected offer ({status}): {body}"));
     }
 
@@ -114,6 +121,13 @@ pub async fn pull_offer_files(
         let path = pull_single_file(client, offer, file, download_dir, events).await?;
         saved.push(path);
     }
+    let base = offer.sender_base_url.trim_end_matches('/');
+    let complete_url = format!("{base}/v1/transfers/{}/complete", offer.offer_id);
+    let _ = client
+        .post(&complete_url)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await;
     Ok(saved)
 }
 
