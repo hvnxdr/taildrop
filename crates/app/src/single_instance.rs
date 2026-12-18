@@ -43,11 +43,16 @@ impl Launch {
         out
     }
 
-    fn decode(input: &str) -> Self {
+    /// `None` for an empty message: a connection that only checks we're still alive.
+    fn decode(input: &str) -> Option<Self> {
         let mut lines = input.lines();
-        let background = lines.next() == Some("background");
+        let background = match lines.next()? {
+            "background" => true,
+            "open" => false,
+            _ => return None,
+        };
         let paths = lines.filter(|l| !l.is_empty()).map(PathBuf::from).collect();
-        Self { background, paths }
+        Some(Self { background, paths })
     }
 }
 
@@ -82,6 +87,9 @@ pub(crate) fn claim(launch: &Launch) -> Claim {
     use std::os::unix::net::{UnixListener, UnixStream};
 
     let path = socket_path();
+    if std::env::var_os(taildrop_core::updater::RELAUNCH_ENV).is_some() {
+        wait_for_previous_instance(&path);
+    }
     if let Ok(mut stream) = UnixStream::connect(&path) {
         match stream.write_all(launch.encode().as_bytes()) {
             Ok(()) => return Claim::Forwarded,
@@ -110,6 +118,18 @@ pub(crate) fn claim(launch: &Launch) -> Claim {
     }
 }
 
+/// After an in-app update the old process spawns us and then exits: wait for it to let go
+/// of the socket instead of handing our launch back to it.
+#[cfg(unix)]
+fn wait_for_previous_instance(path: &std::path::Path) {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::os::unix::net::UnixStream::connect(path).is_ok() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[cfg(not(unix))]
 pub(crate) fn claim(_launch: &Launch) -> Claim {
     Claim::Primary(Primary)
@@ -130,8 +150,10 @@ impl Primary {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { continue };
                     let mut input = String::new();
-                    if stream.take(64 * 1024).read_to_string(&mut input).is_ok() {
-                        on_launch(Launch::decode(&input));
+                    if stream.take(64 * 1024).read_to_string(&mut input).is_ok()
+                        && let Some(launch) = Launch::decode(&input)
+                    {
+                        on_launch(launch);
                     }
                 }
             });
@@ -154,11 +176,12 @@ mod tests {
             background: false,
             paths: vec![PathBuf::from("/a b/c.txt"), PathBuf::from("/d")],
         };
-        assert_eq!(Launch::decode(&launch.encode()), launch);
+        assert_eq!(Launch::decode(&launch.encode()), Some(launch));
         let bg = Launch {
             background: true,
             paths: vec![],
         };
-        assert_eq!(Launch::decode(&bg.encode()), bg);
+        assert_eq!(Launch::decode(&bg.encode()), Some(bg));
+        assert_eq!(Launch::decode(""), None);
     }
 }

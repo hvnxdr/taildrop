@@ -14,6 +14,9 @@ use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 
+/// Set on the app an in-app update relaunches, so it waits for the old process to exit.
+pub const RELAUNCH_ENV: &str = "TAILDROP_RELAUNCHED";
+
 const RELEASES_LATEST_URL: &str = "https://api.github.com/repos/hvnxdr/taildrop/releases/latest";
 const RELEASES_TAG_URL: &str = "https://api.github.com/repos/hvnxdr/taildrop/releases/tags";
 
@@ -483,6 +486,7 @@ fn apply_linux_tarball(
             let args: Vec<String> = std::env::args().skip(1).collect();
             Command::new(&current_exe)
                 .args(&args)
+                .env(RELAUNCH_ENV, "1")
                 .spawn()
                 .context("updated binary, but failed to relaunch")?;
 

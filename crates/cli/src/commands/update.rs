@@ -4,7 +4,7 @@ use indicatif::{ProgressBar, ProgressDrawTarget};
 use serde_json::json;
 use taildrop_core::updater::{self, InstallMode};
 
-use super::{AppContext, service};
+use super::{AppContext, service, tray_autostart};
 use crate::cli::UpdateArgs;
 use crate::exit::{CliError, CliResult};
 
@@ -124,6 +124,15 @@ pub async fn run(ctx: &AppContext, args: UpdateArgs) -> CliResult<()> {
         }
     };
 
+    let tray_started = match tray_autostart::start_if_enabled() {
+        Ok(started) => started,
+        Err(err) => {
+            ctx.output
+                .status_line(&format!("warning: failed to start the tray: {err:#}"));
+            false
+        }
+    };
+
     let payload = json!({
         "current_version": current,
         "target_version": &update.version,
@@ -136,6 +145,7 @@ pub async fn run(ctx: &AppContext, args: UpdateArgs) -> CliResult<()> {
         "installed": true,
         "message": &message,
         "service_restarted": service_restarted,
+        "tray_started": tray_started,
     });
     if ctx.output.is_json() {
         ctx.output.print_json(&payload)?;
@@ -148,6 +158,7 @@ pub async fn run(ctx: &AppContext, args: UpdateArgs) -> CliResult<()> {
             ("installed", "true".to_string()),
             ("message", message),
             ("service_restarted", service_restarted.to_string()),
+            ("tray_started", tray_started.to_string()),
         ];
         ctx.output.print_kv(&pairs);
     }
