@@ -327,22 +327,21 @@ fn normalize_event_name(name: &str) -> String {
 
 fn fact_value(value: &Value, keys: &[&str]) -> Option<Value> {
     if let Some(obj) = value.as_object() {
-        if let Some(found) = lookup_map_key(obj, keys) {
-            if !found.is_null() {
-                return Some(found.clone());
-            }
+        if let Some(found) = lookup_map_key(obj, keys)
+            && !found.is_null()
+        {
+            return Some(found.clone());
         }
         for nested_key in ["data", "event", "details", "offer"] {
             if let Some(nested) = obj.get(nested_key) {
                 if let Some(found) = fact_value(nested, keys) {
                     return Some(found);
                 }
-                if let Some(inner_obj) = nested.as_object() {
-                    if let Some(found) = lookup_map_key(inner_obj, keys) {
-                        if !found.is_null() {
-                            return Some(found.clone());
-                        }
-                    }
+                if let Some(inner_obj) = nested.as_object()
+                    && let Some(found) = lookup_map_key(inner_obj, keys)
+                    && !found.is_null()
+                {
+                    return Some(found.clone());
                 }
             }
         }
@@ -458,10 +457,10 @@ pub(super) fn item_summary(value: &Value) -> String {
     if let Some(summary) = item_field_str(value, &["summary", "preview"]) {
         return summary;
     }
-    if let Some(payload) = value.get("payload") {
-        if let Some(summary) = payload_summary(payload) {
-            return summary;
-        }
+    if let Some(payload) = value.get("payload")
+        && let Some(summary) = payload_summary(payload)
+    {
+        return summary;
     }
     String::new()
 }

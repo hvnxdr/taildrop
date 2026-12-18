@@ -262,7 +262,11 @@ pub(crate) fn merge_records(s: &mut State, snapshot: Vec<DropRecord>) {
     }
     let mut added = false;
     for record in snapshot {
-        match s.records.iter_mut().find(|known| known.offer_id == record.offer_id) {
+        match s
+            .records
+            .iter_mut()
+            .find(|known| known.offer_id == record.offer_id)
+        {
             Some(known) => {
                 if is_ahead(&record.status, &known.status) {
                     known.status = record.status;
@@ -273,7 +277,11 @@ pub(crate) fn merge_records(s: &mut State, snapshot: Vec<DropRecord>) {
                 let mut record = record;
                 let id = record.offer_id;
                 // Events the UI already received for this offer may be newer than the snapshot.
-                for event in s.unmatched_events.iter().filter(|e| event_offer_id(e) == Some(id)) {
+                for event in s
+                    .unmatched_events
+                    .iter()
+                    .filter(|e| event_offer_id(e) == Some(id))
+                {
                     let mut next = record.clone();
                     update_record(&mut next, event);
                     if is_ahead(&next.status, &record.status) {
@@ -288,7 +296,7 @@ pub(crate) fn merge_records(s: &mut State, snapshot: Vec<DropRecord>) {
     }
     if added {
         s.records
-            .sort_by(|a, b| b.timestamp_unix.cmp(&a.timestamp_unix));
+            .sort_by_key(|r| std::cmp::Reverse(r.timestamp_unix));
     }
 }
 
@@ -349,7 +357,11 @@ pub(crate) fn apply_drop_event(s: &mut State, event: &DropEvent) {
                 s.notice = Some(Notice::error(format!("Transfer failed: {error}")));
             }
             let id = event_offer_id(event);
-            match s.records.iter_mut().find(|record| Some(record.offer_id) == id) {
+            match s
+                .records
+                .iter_mut()
+                .find(|record| Some(record.offer_id) == id)
+            {
                 Some(record) => update_record(record, event),
                 None => {
                     if s.unmatched_events.len() >= MAX_UNMATCHED_EVENTS {
@@ -372,9 +384,9 @@ fn event_offer_id(event: &DropEvent) -> Option<Uuid> {
         DropEvent::TransferProgress(progress) | DropEvent::OutgoingTransferProgress(progress) => {
             Some(progress.offer_id)
         }
-        DropEvent::OfferReceived(_) | DropEvent::OfferAutoAccepted(_) | DropEvent::PeersUpdated(_) => {
-            None
-        }
+        DropEvent::OfferReceived(_)
+        | DropEvent::OfferAutoAccepted(_)
+        | DropEvent::PeersUpdated(_) => None,
     }
 }
 
@@ -410,7 +422,9 @@ fn update_record(record: &mut DropRecord, event: &DropEvent) {
         DropEvent::TransferFailed { error, .. } => {
             record.status = DropStatus::Failed(error.clone());
         }
-        DropEvent::OfferReceived(_) | DropEvent::OfferAutoAccepted(_) | DropEvent::PeersUpdated(_) => {}
+        DropEvent::OfferReceived(_)
+        | DropEvent::OfferAutoAccepted(_)
+        | DropEvent::PeersUpdated(_) => {}
     }
 }
 

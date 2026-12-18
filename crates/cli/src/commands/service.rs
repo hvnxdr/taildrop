@@ -313,7 +313,7 @@ fn parse_systemd_exec_start(content: &str) -> Vec<String> {
     for line in content.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("ExecStart=") {
-            let rest = rest.trim_start_matches(|c: char| matches!(c, '-' | '@' | ':' | '+' | '!'));
+            let rest = rest.trim_start_matches(['-', '@', ':', '+', '!']);
             return parse_systemd_words(rest);
         }
     }

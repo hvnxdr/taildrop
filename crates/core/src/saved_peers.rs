@@ -79,8 +79,7 @@ impl SavedPeersStore {
                     .with_context(|| format!("failed to create {}", parent.display()))?;
             }
             let json = serde_json::to_string_pretty(self)?;
-            fs::write(path, json)
-                .with_context(|| format!("failed to write {}", path.display()))?;
+            fs::write(path, json).with_context(|| format!("failed to write {}", path.display()))?;
         }
         Ok(())
     }

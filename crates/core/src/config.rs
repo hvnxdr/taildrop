@@ -34,9 +34,15 @@ pub struct CliConfig {
 pub const CONFIG_KEYS: &[(&str, &str)] = &[
     ("port", "Default listening and target port (u16)"),
     ("download_dir", "Default directory for received files"),
-    ("auto_accept", "Auto-accept incoming offers by default (true|false)"),
+    (
+        "auto_accept",
+        "Auto-accept incoming offers by default (true|false)",
+    ),
     ("default_peer", "Default target peer when omitted"),
-    ("cli.format", "Default output format (auto|table|json|ndjson|plain)"),
+    (
+        "cli.format",
+        "Default output format (auto|table|json|ndjson|plain)",
+    ),
     ("cli.color", "ANSI color mode (auto|always|never)"),
 ];
 
@@ -106,7 +112,10 @@ impl AppConfig {
             "default_peer" => Ok(self.default_peer.clone()),
             "cli.format" => Ok(self.cli.format.clone()),
             "cli.color" => Ok(self.cli.color.clone()),
-            _ => bail!("unknown config key '{key}' (valid keys: {})", valid_keys_csv()),
+            _ => bail!(
+                "unknown config key '{key}' (valid keys: {})",
+                valid_keys_csv()
+            ),
         }
     }
 
@@ -154,7 +163,10 @@ impl AppConfig {
                 }
                 self.cli.color = Some(v);
             }
-            _ => bail!("unknown config key '{key}' (valid keys: {})", valid_keys_csv()),
+            _ => bail!(
+                "unknown config key '{key}' (valid keys: {})",
+                valid_keys_csv()
+            ),
         }
         Ok(())
     }
@@ -167,7 +179,10 @@ impl AppConfig {
             "default_peer" => self.default_peer = None,
             "cli.format" => self.cli.format = None,
             "cli.color" => self.cli.color = None,
-            _ => bail!("unknown config key '{key}' (valid keys: {})", valid_keys_csv()),
+            _ => bail!(
+                "unknown config key '{key}' (valid keys: {})",
+                valid_keys_csv()
+            ),
         }
         Ok(())
     }
@@ -206,11 +221,7 @@ impl AppConfig {
             ConfigEntry {
                 key: "cli.color".into(),
                 value: self.cli.color.clone(),
-                effective: self
-                    .cli
-                    .color
-                    .clone()
-                    .unwrap_or_else(|| "auto".to_string()),
+                effective: self.cli.color.clone().unwrap_or_else(|| "auto".to_string()),
             },
         ]
     }

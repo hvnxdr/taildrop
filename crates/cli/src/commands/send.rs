@@ -244,7 +244,7 @@ pub async fn run(ctx: &AppContext, mut args: SendArgs) -> CliResult<()> {
         ..NodeConfig::default()
     })
     .await
-    .map_err(|err| CliError::general(err))?;
+    .map_err(CliError::general)?;
 
     // Subscribe before sending so an early completion event cannot be missed.
     let mut rx = node.subscribe();

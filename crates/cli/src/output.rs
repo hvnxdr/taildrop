@@ -9,8 +9,9 @@ use serde::Serialize;
 
 use crate::exit::{CliError, CliResult};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Default)]
 pub enum OutputFormat {
+    #[default]
     Auto,
     Table,
     Json,
@@ -28,12 +29,6 @@ impl fmt::Display for OutputFormat {
             OutputFormat::Plain => "plain",
         };
         f.write_str(value)
-    }
-}
-
-impl Default for OutputFormat {
-    fn default() -> Self {
-        OutputFormat::Auto
     }
 }
 

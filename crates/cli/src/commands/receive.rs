@@ -113,7 +113,7 @@ pub async fn run(ctx: &AppContext, args: ReceiveArgs) -> CliResult<()> {
         ..NodeConfig::default()
     })
     .await
-    .map_err(|err| CliError::general(err))?;
+    .map_err(CliError::general)?;
 
     // Subscribe before advertising the listener so no early event is missed.
     let mut rx = node.subscribe();

@@ -102,7 +102,8 @@ fn render_icon(size: u32) -> Vec<u8> {
                 pixels[index] = (r_sum / n).round() as u8;
                 pixels[index + 1] = (g_sum / n).round() as u8;
                 pixels[index + 2] = (b_sum / n).round() as u8;
-                pixels[index + 3] = (covered as f32 / (SAMPLES * SAMPLES) as f32 * 255.0).round() as u8;
+                pixels[index + 3] =
+                    (covered as f32 / (SAMPLES * SAMPLES) as f32 * 255.0).round() as u8;
             }
         }
     }

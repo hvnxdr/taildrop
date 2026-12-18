@@ -31,9 +31,7 @@ pub async fn run(ctx: &AppContext, args: UninstallArgs) -> CliResult<()> {
     let mut config_removed = false;
 
     if ctx.dry_run {
-        if service_installed
-            && let Some(unit_path) = service::unit_file_path()
-        {
+        if service_installed && let Some(unit_path) = service::unit_file_path() {
             would_remove.push(unit_path.display().to_string());
         }
         for path in &targets {

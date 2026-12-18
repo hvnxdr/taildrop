@@ -314,14 +314,14 @@ async fn handle_transfer(
     };
 
     if total == 0 {
-        let _ = state.events.send(DropEvent::OutgoingTransferProgress(
-            TransferProgress {
+        let _ = state
+            .events
+            .send(DropEvent::OutgoingTransferProgress(TransferProgress {
                 offer_id,
                 file_name: entry.file_name.clone(),
                 transferred_bytes: 0,
                 total_bytes: 0,
-            },
-        ));
+            }));
         state.mark_outgoing_file_served(offer_id, &file_id).await;
     }
 
@@ -329,12 +329,7 @@ async fn handle_transfer(
     let stream_file_id = file_id;
     let stream_file_name = entry.file_name;
     let tracked = futures_util::stream::unfold(
-        (
-            ReaderStream::new(file.take(len)),
-            start,
-            0u64,
-            total == 0,
-        ),
+        (ReaderStream::new(file.take(len)), start, 0u64, total == 0),
         move |(mut reader, mut served, mut last_emitted, finished)| {
             let state = stream_state.clone();
             let file_id = stream_file_id.clone();

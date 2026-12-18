@@ -73,11 +73,9 @@ pub async fn run(ctx: &AppContext, args: DaemonArgs) -> CliResult<()> {
         ..NodeConfig::default()
     })
     .await
-    .map_err(|err| CliError::general(err))?;
+    .map_err(CliError::general)?;
 
-    let control = if ctx.standalone {
-        None
-    } else if !cfg!(unix) && ctx.socket.is_none() {
+    let control = if ctx.standalone || (!cfg!(unix) && ctx.socket.is_none()) {
         None
     } else {
         let socket_path = ctx.control_socket_path();

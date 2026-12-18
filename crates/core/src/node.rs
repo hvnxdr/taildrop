@@ -188,21 +188,20 @@ impl TaildropNode {
         if let Some(self_peer) = ts_status
             .as_ref()
             .and_then(|status| status.self_peer.as_ref())
+            && let Some(ip) = self_peer.ipv4
         {
-            if let Some(ip) = self_peer.ipv4 {
-                let self_gossip = GossipPeer {
-                    name: identity.name.clone(),
-                    dns_name: self_peer.dns_name.clone(),
-                    os: if self_peer.os.is_empty() {
-                        identity.os.clone()
-                    } else {
-                        self_peer.os.clone()
-                    },
-                    addr: SocketAddr::new(IpAddr::V4(ip), listen_addr.port()),
-                    online: true,
-                };
-                *server_state.gossip_peers.write().await = vec![self_gossip];
-            }
+            let self_gossip = GossipPeer {
+                name: identity.name.clone(),
+                dns_name: self_peer.dns_name.clone(),
+                os: if self_peer.os.is_empty() {
+                    identity.os.clone()
+                } else {
+                    self_peer.os.clone()
+                },
+                addr: SocketAddr::new(IpAddr::V4(ip), listen_addr.port()),
+                online: true,
+            };
+            *server_state.gossip_peers.write().await = vec![self_gossip];
         }
 
         let records = Arc::new(RwLock::new(Vec::new()));
@@ -380,10 +379,10 @@ impl TaildropNode {
         if !listen_ip.is_unspecified() {
             return listen_ip;
         }
-        if let Some(ip) = local_ip_for_peer(peer_addr) {
-            if !ip.is_unspecified() {
-                return ip;
-            }
+        if let Some(ip) = local_ip_for_peer(peer_addr)
+            && !ip.is_unspecified()
+        {
+            return ip;
         }
         if let Some(ip) = self
             .tailscale_status
@@ -443,10 +442,8 @@ impl TaildropNode {
                 let self_device_id = self_device_id.clone();
                 async move { probe_gossip_peer(&client, gp, &self_device_id).await }
             });
-            for maybe in join_all(probes).await {
-                if let Some(peer) = maybe {
-                    merge_peer(&mut peers, peer);
-                }
+            for peer in join_all(probes).await.into_iter().flatten() {
+                merge_peer(&mut peers, peer);
             }
         }
 
@@ -675,10 +672,8 @@ impl TaildropNode {
             let self_device_id = self_device_id.clone();
             async move { probe_gossip_peer(&client, gp, &self_device_id).await }
         });
-        for maybe in join_all(gossip_probes).await {
-            if let Some(peer) = maybe {
-                merge_peer(&mut results, peer);
-            }
+        for peer in join_all(gossip_probes).await.into_iter().flatten() {
+            merge_peer(&mut results, peer);
         }
 
         sort_peers(&mut results);
@@ -747,11 +742,12 @@ impl TaildropNode {
 
         let mut gossip = Vec::with_capacity(peers.len() + 1);
         let mut seen = HashSet::new();
-        if let Some(self_entry) = self_gossip {
-            if self_entry.addr.port() != 0 && !self_entry.addr.ip().is_unspecified() {
-                seen.insert(self_entry.addr);
-                gossip.push(self_entry);
-            }
+        if let Some(self_entry) = self_gossip
+            && self_entry.addr.port() != 0
+            && !self_entry.addr.ip().is_unspecified()
+        {
+            seen.insert(self_entry.addr);
+            gossip.push(self_entry);
         }
         for peer in peers {
             if peer.addr.port() == 0 || peer.addr.ip().is_unspecified() {
@@ -1002,10 +998,9 @@ pub async fn resolve_peer_target(target: &str, default_port: u16) -> Result<Sock
     if let Some(inner) = target
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
+        && let Ok(ip) = inner.parse::<IpAddr>()
     {
-        if let Ok(ip) = inner.parse::<IpAddr>() {
-            return Ok(SocketAddr::new(ip, default_port));
-        }
+        return Ok(SocketAddr::new(ip, default_port));
     }
 
     let (host, port) = if let Some((host, port_str)) = target.rsplit_once(':') {
@@ -1446,10 +1441,10 @@ mod tests {
 
         let got_update = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if let Ok(DropEvent::PeersUpdated(list)) = rx_a.recv().await {
-                    if list.iter().any(|p| p.addr == node_b.listen_addr) {
-                        return true;
-                    }
+                if let Ok(DropEvent::PeersUpdated(list)) = rx_a.recv().await
+                    && list.iter().any(|p| p.addr == node_b.listen_addr)
+                {
+                    return true;
                 }
             }
         })

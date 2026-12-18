@@ -263,17 +263,28 @@ pub(crate) async fn claim_dest_path(dir: &Path, filename: &str) -> Result<PathBu
             Some(e) => dir.join(format!("{stem} ({i}).{e}")),
             None => dir.join(format!("{stem} ({i})")),
         }))
-        .chain(std::iter::once(
-            dir.join(format!("{}-{}", uuid::Uuid::new_v4(), filename)),
-        ));
+        .chain(std::iter::once(dir.join(format!(
+            "{}-{}",
+            uuid::Uuid::new_v4(),
+            filename
+        ))));
     for candidate in candidates {
-        match OpenOptions::new().write(true).create_new(true).open(&candidate).await {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+            .await
+        {
             Ok(_) => return Ok(candidate),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
-                return Err(err).with_context(|| format!("failed to create {}", candidate.display()));
+                return Err(err)
+                    .with_context(|| format!("failed to create {}", candidate.display()));
             }
         }
     }
-    Err(anyhow!("no free file name for {filename} in {}", dir.display()))
+    Err(anyhow!(
+        "no free file name for {filename} in {}",
+        dir.display()
+    ))
 }

@@ -126,10 +126,10 @@ pub async fn discover_status() -> Result<TailscaleStatus> {
             "/run/tailscale/tailscaled.sock",
             "/var/run/tailscale/tailscaled.sock",
         ] {
-            if Path::new(sock).exists() {
-                if let Ok(status) = query_unix_socket(sock).await {
-                    return Ok(status);
-                }
+            if Path::new(sock).exists()
+                && let Ok(status) = query_unix_socket(sock).await
+            {
+                return Ok(status);
             }
         }
     }
