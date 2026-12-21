@@ -1794,6 +1794,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn served_files_are_dropped_even_if_the_receiver_never_confirms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sender = spawn_test_node("alpha", true, tmp.path().join("sender")).await;
+        // Leaves the offer pending, so only the GET below downloads the file.
+        let receiver = spawn_test_node("beta", false, tmp.path().join("receiver")).await;
+        let mut rx = sender.subscribe();
+
+        let src = tmp.path().join("done.txt");
+        fs::write(&src, b"done").await.unwrap();
+        let resp = sender
+            .send_files(receiver.listen_addr, "beta".into(), vec![src])
+            .await
+            .unwrap();
+        let file_id = sender
+            .server_state
+            .outgoing_files
+            .read()
+            .await
+            .keys()
+            .next()
+            .expect("file is served while pending")
+            .1
+            .clone();
+        let url = format!(
+            "http://{}/v1/transfers/{}/{file_id}",
+            sender.listen_addr, resp.offer_id
+        );
+        let client = build_http_client();
+        let body = client.get(&url).send().await.unwrap().bytes().await;
+        assert_eq!(body.unwrap(), "done");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !matches!(
+                rx.recv().await.unwrap(),
+                DropEvent::OutgoingTransferCompleted { offer_id } if offer_id == resp.offer_id
+            ) {}
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            client.get(&url).send().await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn losing_the_config_dir_does_not_loosen_a_running_node() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blocked = spawn_test_node("blocked", true, tmp.path().join("blocked")).await;
+        let unknown = spawn_test_node("unknown", true, tmp.path().join("unknown")).await;
+        let receiver_dir = tmp.path().join("receiver");
+        let mut trust = TrustStore::load_or_create(&receiver_dir).unwrap();
+        block_peer(&mut trust, &blocked.identity);
+        let receiver = spawn_disk_node("receiver", &receiver_dir, true, true).await;
+
+        fs::rename(&receiver_dir, tmp.path().join("gone"))
+            .await
+            .unwrap();
+        for (sender, expected) in [
+            (&blocked, OfferStatus::Rejected),
+            (&unknown, OfferStatus::Pending),
+        ] {
+            let resp = sender
+                .send_text(receiver.listen_addr, "receiver".into(), "hi".into())
+                .await
+                .unwrap();
+            assert_eq!(resp.status, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn running_node_reloads_trust_policies_from_disk() {
         let tmp = tempfile::tempdir().unwrap();
         let sender = spawn_test_node("sender", true, tmp.path().join("sender")).await;

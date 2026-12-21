@@ -114,7 +114,11 @@ impl ServerState {
         let Some(dir) = &self.auto_accept_config_dir else {
             return self.auto_accept_default;
         };
-        match AppConfig::load(dir) {
+        // On first run a missing directory means defaults; here it means the settings went away.
+        let config = std::fs::metadata(dir)
+            .map_err(Into::into)
+            .and_then(|_| AppConfig::load(dir));
+        match config {
             Ok(config) => config.effective_auto_accept(),
             Err(err) => {
                 warn!("failed to read config, asking before accepting: {err:#}");
@@ -142,8 +146,8 @@ impl ServerState {
     }
 
     pub async fn mark_outgoing_completed(&self, offer_id: Uuid) {
+        self.discard_outgoing(offer_id).await;
         let newly_inserted = self.completed_outgoing.write().await.insert(offer_id);
-        self.outgoing_remaining.write().await.remove(&offer_id);
         if newly_inserted {
             let _ = self
                 .events
@@ -330,7 +334,6 @@ async fn handle_transfer_complete(
     State(state): State<ServerState>,
     AxumPath(offer_id): AxumPath<Uuid>,
 ) -> StatusCode {
-    state.discard_outgoing(offer_id).await;
     state.mark_outgoing_completed(offer_id).await;
     StatusCode::NO_CONTENT
 }

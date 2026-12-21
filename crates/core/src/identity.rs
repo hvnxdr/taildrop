@@ -174,6 +174,10 @@ impl TrustStore {
         let Some(path) = &self.path else {
             return Ok(());
         };
+        if let Some(dir) = path.parent() {
+            // `load_or_create` made the directory, so a missing one doesn't mean "no policies".
+            fs::metadata(dir).with_context(|| format!("failed to read {}", dir.display()))?;
+        }
         let raw = crate::config::read_if_exists(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
         self.peers = match raw {
