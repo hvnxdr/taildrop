@@ -64,6 +64,29 @@ impl OfferPayload {
     }
 }
 
+/// Largest offer (text, link or file list), measured as JSON, that a node sends or accepts.
+/// Offers are relayed over the control socket, whose frames are capped at 1 MiB, so this
+/// leaves room for a history record's other fields.
+pub const MAX_OFFER_BYTES: usize = 512 * 1024;
+
+#[derive(Debug)]
+pub struct OfferTooLarge {
+    pub bytes: usize,
+}
+
+impl std::fmt::Display for OfferTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "too large to send: the text, link or file list takes {} as an offer, the limit is {}",
+            format_bytes(self.bytes as u64),
+            format_bytes(MAX_OFFER_BYTES as u64)
+        )
+    }
+}
+
+impl std::error::Error for OfferTooLarge {}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OfferRequest {
     pub offer_id: Uuid,
@@ -103,6 +126,14 @@ impl OfferRequest {
         let bytes = req.canonical_bytes()?;
         req.signature_b64 = identity.sign(&bytes);
         Ok(req)
+    }
+
+    pub fn check_size(&self) -> Result<()> {
+        let bytes = serde_json::to_vec(self)?.len();
+        if bytes > MAX_OFFER_BYTES {
+            return Err(OfferTooLarge { bytes }.into());
+        }
+        Ok(())
     }
 
     pub fn verify(&self) -> Result<()> {

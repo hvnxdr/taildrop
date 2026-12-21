@@ -270,6 +270,19 @@ async fn handle_offer(
     State(state): State<ServerState>,
     Json(offer): Json<OfferRequest>,
 ) -> Response {
+    if let Err(err) = offer.check_size() {
+        warn!("rejected oversized offer: {err}");
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(OfferResponse {
+                offer_id: offer.offer_id,
+                status: OfferStatus::Rejected,
+                message: Some(err.to_string()),
+            }),
+        )
+            .into_response();
+    }
+
     if let Err(err) = offer.verify() {
         warn!("rejected invalid offer signature: {err}");
         return (
@@ -364,6 +377,9 @@ async fn handle_transfer(
     };
 
     let total = entry.size;
+    if file.metadata().await.is_ok_and(|meta| meta.len() != total) {
+        return (StatusCode::CONFLICT, "file changed since it was offered").into_response();
+    }
     let range_header = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())

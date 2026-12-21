@@ -9,6 +9,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::node::{DropRecord, TaildropNode};
+#[cfg(unix)]
+use crate::protocol::OfferTooLarge;
 use crate::protocol::{
     DropEvent, OfferRequest, OfferResponse, OfferStatus, PeerStatus, TransferProgress,
 };
@@ -458,10 +460,7 @@ async fn handle_control_request(node: &TaildropNode, request: ControlRequest) ->
             };
             Ok(serde_json::to_value(peers)?)
         }
-        ControlRequest::ListInbox => {
-            let inbox = node.pending_incoming().await;
-            Ok(serde_json::to_value(inbox)?)
-        }
+        ControlRequest::ListInbox => fit_frame(node.pending_incoming().await),
         ControlRequest::AcceptOffer { offer_id } => {
             node.accept_offer(offer_id).await?;
             Ok(json!({ "offer_id": offer_id, "status": "accepted" }))
@@ -475,7 +474,7 @@ async fn handle_control_request(node: &TaildropNode, request: ControlRequest) ->
             if let Some(limit) = limit {
                 history.truncate(limit);
             }
-            Ok(serde_json::to_value(history)?)
+            fit_frame(history)
         }
         ControlRequest::AddPeer { target } => {
             Ok(serde_json::to_value(node.add_manual_peer(&target).await?)?)
@@ -506,6 +505,24 @@ async fn handle_control_request(node: &TaildropNode, request: ControlRequest) ->
             "subscribe_events must be handled as an event stream"
         )),
     }
+}
+
+/// A list reply limited to one control frame: newest first, leaving out entries that no
+/// longer fit. Splitting it over several frames would break older clients.
+#[cfg(unix)]
+fn fit_frame<T: Serialize>(items: Vec<T>) -> Result<Value> {
+    // Headroom for the response envelope around the list.
+    let mut room = MAX_CONTROL_LINE_BYTES - 1024;
+    let mut fitted = Vec::new();
+    for item in items {
+        let value = serde_json::to_value(item)?;
+        let len = serde_json::to_string(&value)?.len() + 1;
+        if len <= room {
+            room -= len;
+            fitted.push(value);
+        }
+    }
+    Ok(Value::Array(fitted))
 }
 
 #[cfg(unix)]
@@ -565,6 +582,10 @@ impl ControlClient {
     ) -> Result<T> {
         let mut line = serde_json::to_string(&request)?;
         line.push('\n');
+        // The daemon hangs up on a longer frame, which would hide the reason.
+        if line.len() > MAX_CONTROL_LINE_BYTES {
+            return Err(OfferTooLarge { bytes: line.len() }.into());
+        }
         self.writer.write_all(line.as_bytes()).await?;
         self.writer.flush().await?;
         match self.read_response().await? {
@@ -797,6 +818,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::node::{DropStatus, NodeConfig};
+    use crate::protocol::OfferPayload;
 
     async fn spawn_test_node(name: &str, auto_accept: bool, dir: PathBuf) -> TaildropNode {
         TaildropNode::start(NodeConfig {
@@ -1091,5 +1113,66 @@ mod tests {
         let status_json = serde_json::to_value(ControlEvent::PeersUpdated { count: 3 }).unwrap();
         assert_eq!(status_json["type"], "peers_updated");
         assert_eq!(status_json["count"], 3);
+    }
+
+    #[tokio::test]
+    async fn large_texts_stay_within_control_frames() {
+        let tmp_sender = tempfile::tempdir().unwrap();
+        let tmp_receiver = tempfile::tempdir().unwrap();
+        let sender = spawn_test_node("sender", true, tmp_sender.path().to_path_buf()).await;
+        let receiver = spawn_test_node("receiver", false, tmp_receiver.path().to_path_buf()).await;
+        let socket_path = tmp_receiver.path().join("control.sock");
+        let _handle = start_control_server(receiver.clone(), socket_path.clone())
+            .await
+            .unwrap();
+        let connect = async || ControlClient::connect(&socket_path).await.unwrap();
+        let mut events = connect().await.subscribe_events().await.unwrap();
+        let mut client = connect().await;
+
+        // Control characters take six bytes each in JSON, so three of these overflow a frame.
+        let text = "\u{1}".repeat(80_000);
+        for _ in 0..3 {
+            sender
+                .send_text(receiver.listen_addr, "receiver".into(), text.clone())
+                .await
+                .unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(5), events.next_event())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(event, Some(ControlEvent::OfferReceived { .. })));
+        }
+        sender
+            .send_text(receiver.listen_addr, "receiver".into(), "small".into())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), events.next_event())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Two large entries fit; the small one is listed wherever it sorts.
+        assert_eq!(client.list_inbox().await.unwrap().len(), 3);
+        let history = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let history = client.list_history(None).await.unwrap();
+                if history.len() == 3 {
+                    return history;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(&history[0].payload, OfferPayload::Text { text } if text == "small"));
+
+        for len in [100_000, 2_000_000] {
+            let err = client
+                .send_text(sender.listen_addr, "sender".into(), "\u{1}".repeat(len))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("too large to send"), "{err:#}");
+        }
+        assert_eq!(client.status().await.unwrap().pending_inbox, 4);
     }
 }

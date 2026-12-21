@@ -7,7 +7,7 @@ use anyhow::anyhow;
 use indicatif::{ProgressBar, ProgressDrawTarget};
 use serde::Serialize;
 use taildrop_core::control::ControlClient;
-use taildrop_core::protocol::format_bytes;
+use taildrop_core::protocol::{OfferTooLarge, format_bytes};
 use taildrop_core::{DropEvent, NodeConfig, OfferResponse, OfferStatus, TaildropNode};
 use tokio::io::AsyncReadExt;
 use tokio::sync::broadcast;
@@ -291,6 +291,9 @@ pub async fn run(ctx: &AppContext, mut args: SendArgs) -> CliResult<()> {
         }
     };
     let resp = send_result.map_err(|err| {
+        if err.is::<OfferTooLarge>() {
+            return CliError::usage(err.to_string()).with_hint("send it as a file instead");
+        }
         CliError::unreachable(format!(
             "failed to reach {} ({peer_addr}): {err:#}",
             peer_name
