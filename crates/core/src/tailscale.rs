@@ -43,9 +43,9 @@ struct RawStatus {
     backend_state: String,
     #[serde(rename = "Self")]
     self_node: Option<RawNode>,
-    #[serde(default)]
     /// Ordered by key, so peers that tie in the sort below keep the same order every time.
-    peer: BTreeMap<String, RawNode>,
+    /// Go writes a nil map or pointer as `null`, which `serde(default)` alone would reject.
+    peer: Option<BTreeMap<String, Option<RawNode>>>,
 }
 
 #[derive(Deserialize)]
@@ -59,8 +59,8 @@ struct RawNode {
     dns_name: String,
     #[serde(rename = "OS", default)]
     os: String,
-    #[serde(rename = "TailscaleIPs", default)]
-    tailscale_ips: Vec<String>,
+    #[serde(rename = "TailscaleIPs")]
+    tailscale_ips: Option<Vec<String>>,
     #[serde(default)]
     online: bool,
     #[serde(rename = "UserID")]
@@ -71,6 +71,7 @@ fn convert_node(raw: RawNode, is_self: bool) -> TailscalePeer {
     let ipv4 = raw
         .tailscale_ips
         .iter()
+        .flatten()
         .find_map(|ip| ip.parse::<Ipv4Addr>().ok());
     let dns_name = raw.dns_name.trim_end_matches('.').to_string();
     TailscalePeer {
@@ -142,13 +143,20 @@ pub async fn discover_status() -> Result<TailscaleStatus> {
 async fn query_unix_socket(socket_path: &str) -> Result<TailscaleStatus> {
     use tokio::net::UnixStream;
 
-    let mut stream = UnixStream::connect(socket_path)
+    // HTTP/1.0, so the server can't chunk the body: it ends when the connection closes.
+    let req = "GET /localapi/v0/status HTTP/1.0\r\nHost: local-tailscaled.sock\r\n\r\n";
+    let exchange = async {
+        let mut stream = UnixStream::connect(socket_path)
+            .await
+            .with_context(|| format!("failed to connect to {socket_path}"))?;
+        stream.write_all(req.as_bytes()).await?;
+        let mut buf = Vec::new();
+        stream.take(16 * 1024 * 1024).read_to_end(&mut buf).await?;
+        anyhow::Ok(buf)
+    };
+    let buf = tokio::time::timeout(std::time::Duration::from_secs(5), exchange)
         .await
-        .with_context(|| format!("failed to connect to {socket_path}"))?;
-    let req = "GET /localapi/v0/status HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n";
-    stream.write_all(req.as_bytes()).await?;
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await?;
+        .context("timed out waiting for tailscaled LocalAPI")??;
 
     let body = extract_http_body(&buf)?;
     parse_status_json(body)
@@ -186,7 +194,9 @@ pub fn parse_status_json(bytes: &[u8]) -> Result<TailscaleStatus> {
     let self_peer = raw.self_node.map(|n| convert_node(n, true));
     let mut peers: Vec<TailscalePeer> = raw
         .peer
+        .unwrap_or_default()
         .into_values()
+        .flatten()
         .map(|n| convert_node(n, false))
         .collect();
     peers.sort_by(|a, b| {
@@ -247,5 +257,63 @@ mod tests {
         assert!(st.peers[0].online);
         assert_eq!(st.peers[1].host_name, "macbook");
         assert!(!st.peers[1].online);
+    }
+
+    #[test]
+    fn treats_null_like_missing() {
+        for json in [
+            r#"{"BackendState": "Running", "Self": null, "Peer": null}"#,
+            r#"{"Self": {"TailscaleIPs": null}, "Peer": {"k1": null}}"#,
+            r#"{"Peer": {"k1": {"TailscaleIPs": null, "UserID": null}}}"#,
+        ] {
+            let st = parse_status_json(json.as_bytes()).expect(json);
+            assert_eq!(st.self_ipv4(), None);
+            assert!(st.peers.iter().all(|p| p.ipv4.is_none()));
+        }
+    }
+
+    /// Answers one request on a throwaway socket the way Go's server does: chunked for
+    /// HTTP/1.1, delimited by closing the connection for HTTP/1.0.
+    #[cfg(unix)]
+    async fn query_fake_socket(status: &str, body: &str) -> Result<TailscaleStatus> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tailscaled.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (status, body) = (status.to_string(), body.to_string());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                req.push(stream.read_u8().await.unwrap());
+            }
+            let reply = if String::from_utf8_lossy(&req).contains(" HTTP/1.1\r\n") {
+                let len = body.len();
+                format!(
+                    "HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n\r\n{len:x}\r\n{body}\r\n0\r\n\r\n"
+                )
+            } else {
+                format!("HTTP/1.0 {status}\r\n\r\n{body}")
+            };
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let result = query_unix_socket(path.to_str().unwrap()).await;
+        server.await.unwrap();
+        result
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reads_status_from_local_api_socket() {
+        let st = query_fake_socket("200 OK", r#"{"BackendState": "Running"}"#)
+            .await
+            .unwrap();
+        assert_eq!(st.backend_state, "Running");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_non_200_from_local_api() {
+        let err = query_fake_socket("403 Forbidden", "{}").await.unwrap_err();
+        assert!(err.to_string().contains("403"), "{err}");
     }
 }
