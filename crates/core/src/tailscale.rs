@@ -27,10 +27,11 @@ pub struct TailscaleStatus {
 }
 
 impl TailscaleStatus {
-    /// Fail when Tailscale is logged out or still starting. It then answers with an empty device
-    /// list, which callers must not mistake for a tailnet without other devices.
+    /// Fail when Tailscale is logged out, awaiting approval or still starting. It then answers
+    /// with an empty device list, which callers must not mistake for a tailnet without other devices.
     pub(crate) fn require_connected(self) -> Result<Self> {
-        if self.self_ipv4().is_none() && !self.backend_state.eq_ignore_ascii_case("running") {
+        let running = self.backend_state.eq_ignore_ascii_case("running");
+        if !running && (self.self_ipv4().is_none() || self.peers.is_empty()) {
             return Err(anyhow!(
                 "Tailscale is not connected ({})",
                 self.backend_state
@@ -294,9 +295,19 @@ mod tests {
     #[test]
     fn logged_out_is_not_an_empty_tailnet() {
         let status = |json: &str| parse_status_json(json.as_bytes()).unwrap();
-        let logged_out = r#"{"BackendState": "NeedsLogin", "Self": {}, "Peer": null}"#;
-        let err = status(logged_out).require_connected().unwrap_err();
-        assert!(err.to_string().contains("NeedsLogin"), "{err}");
+        for (state, json) in [
+            (
+                "NeedsLogin",
+                r#"{"BackendState": "NeedsLogin", "Self": {}, "Peer": null}"#,
+            ),
+            (
+                "NeedsMachineAuth",
+                r#"{"BackendState": "NeedsMachineAuth", "Self": {"TailscaleIPs": ["100.64.0.1"]}, "Peer": null}"#,
+            ),
+        ] {
+            let err = status(json).require_connected().unwrap_err();
+            assert!(err.to_string().contains(state), "{err}");
+        }
 
         let alone = r#"{"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.0.1"]}, "Peer": null}"#;
         assert!(status(alone).require_connected().is_ok());
