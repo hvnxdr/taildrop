@@ -37,6 +37,9 @@ pub struct NodeConfig {
     pub download_dir: PathBuf,
     pub device_name: Option<String>,
     pub auto_accept_default: bool,
+    /// Take `auto_accept` from `config.toml` in `config_dir` for every offer instead of
+    /// `auto_accept_default`, so changes apply without a restart.
+    pub auto_accept_from_config: bool,
     pub ephemeral_identity: bool,
     /// Ask Tailscale (LocalAPI or CLI) for the tailnet's devices. Never available on Android;
     /// when off or unavailable, peers come from saved, learned, gossiped and cached devices.
@@ -52,6 +55,7 @@ impl Default for NodeConfig {
             download_dir: default_download_dir(),
             device_name: None,
             auto_accept_default: true,
+            auto_accept_from_config: false,
             ephemeral_identity: false,
             tailscale_discovery: true,
         }
@@ -167,6 +171,9 @@ impl TaildropNode {
             tailscale_user_id: Arc::new(RwLock::new(ts_user_id)),
             download_dir: config.download_dir.clone(),
             auto_accept_default: config.auto_accept_default,
+            auto_accept_config_dir: config
+                .auto_accept_from_config
+                .then(|| config.config_dir.clone()),
             trust_store: Arc::new(RwLock::new(trust_store)),
             outgoing_files: Arc::new(RwLock::new(HashMap::new())),
             outgoing_remaining: Arc::new(RwLock::new(HashMap::new())),
@@ -175,7 +182,6 @@ impl TaildropNode {
             active_outgoing_streams: Arc::new(AtomicUsize::new(0)),
             last_outgoing_activity_ms: Arc::new(AtomicU64::new(0)),
             pending_incoming: Arc::new(RwLock::new(HashMap::new())),
-            pending_outgoing: Arc::new(RwLock::new(Vec::new())),
             gossip_peers: Arc::new(RwLock::new(Vec::new())),
             learned_peers: Arc::new(RwLock::new(HashSet::new())),
             http_client,
@@ -954,11 +960,7 @@ impl TaildropNode {
                     OfferStatus::Pending => DropStatus::PendingApproval,
                     OfferStatus::Rejected => {
                         if is_files {
-                            self.server_state
-                                .outgoing_remaining
-                                .write()
-                                .await
-                                .remove(&offer.offer_id);
+                            self.server_state.discard_outgoing(offer.offer_id).await;
                         }
                         DropStatus::Rejected
                     }
@@ -978,12 +980,8 @@ impl TaildropNode {
                 Ok(ok)
             }
             Err(err) => {
-                warn!(%peer_addr, "offer send failed, queueing locally: {err}");
-                self.server_state
-                    .pending_outgoing
-                    .write()
-                    .await
-                    .push(offer.clone());
+                warn!(%peer_addr, "offer send failed: {err}");
+                self.server_state.discard_outgoing(offer.offer_id).await;
                 self.records.write().await.insert(
                     0,
                     DropRecord {
@@ -1240,6 +1238,9 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
+    use crate::config::AppConfig;
+    use crate::identity::{TrustPolicy, TrustedPeer};
+
     async fn spawn_test_node(name: &str, auto_accept: bool, dir: PathBuf) -> TaildropNode {
         TaildropNode::start(NodeConfig {
             bind_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
@@ -1248,11 +1249,49 @@ mod tests {
             download_dir: dir.join("downloads"),
             device_name: Some(name.into()),
             auto_accept_default: auto_accept,
+            auto_accept_from_config: false,
             ephemeral_identity: true,
             tailscale_discovery: false,
         })
         .await
         .expect("start test node")
+    }
+
+    async fn spawn_disk_node(
+        name: &str,
+        config_dir: &Path,
+        auto_accept_default: bool,
+        auto_accept_from_config: bool,
+    ) -> TaildropNode {
+        TaildropNode::start(NodeConfig {
+            bind_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+            port: 0,
+            config_dir: config_dir.to_path_buf(),
+            download_dir: config_dir.join("downloads"),
+            device_name: Some(name.into()),
+            auto_accept_default,
+            auto_accept_from_config,
+            ephemeral_identity: false,
+            tailscale_discovery: false,
+        })
+        .await
+        .expect("start disk node")
+    }
+
+    fn free_loopback_addr() -> SocketAddr {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    fn block_peer(store: &mut TrustStore, sender: &DeviceIdentity) {
+        store
+            .set_peer(TrustedPeer {
+                device_id: sender.device_id.clone(),
+                name: sender.name.clone(),
+                public_key_b64: sender.public_key_b64(),
+                policy: TrustPolicy::Block,
+            })
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1392,6 +1431,7 @@ mod tests {
             download_dir: config_dir.join("downloads"),
             device_name: Some("phone".into()),
             auto_accept_default: true,
+            auto_accept_from_config: false,
             ephemeral_identity: false,
             tailscale_discovery: false,
         })
@@ -1569,6 +1609,7 @@ mod tests {
             download_dir: tmp.path().join("downloads"),
             device_name: Some("wildcard".into()),
             auto_accept_default: true,
+            auto_accept_from_config: false,
             ephemeral_identity: true,
             tailscale_discovery: false,
         })
@@ -1605,6 +1646,7 @@ mod tests {
             download_dir: tmp_a.path().join("downloads"),
             device_name: Some("sender".into()),
             auto_accept_default: true,
+            auto_accept_from_config: false,
             ephemeral_identity: true,
             tailscale_discovery: false,
         })
@@ -1632,6 +1674,216 @@ mod tests {
         .await
         .expect("transfer from wildcard-bound sender should complete");
         assert_eq!(fs::read(&saved[0]).await.unwrap(), b"from 0.0.0.0");
+    }
+
+    #[tokio::test]
+    async fn failed_sends_leave_no_pending_offers_or_served_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let node = spawn_test_node("alpha", true, tmp.path().to_path_buf()).await;
+        let dead_addr = free_loopback_addr();
+        let client = build_http_client();
+
+        assert!(
+            node.send_text(dead_addr, "ghost".into(), "hi".into())
+                .await
+                .is_err()
+        );
+        let pending_url = format!("http://{}/v1/pending", node.listen_addr);
+        assert_eq!(
+            client.get(&pending_url).send().await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+
+        let src = tmp.path().join("leak.txt");
+        fs::write(&src, b"do not leak").await.unwrap();
+        assert!(
+            node.send_files(dead_addr, "ghost".into(), vec![src])
+                .await
+                .is_err()
+        );
+        let record = node
+            .records()
+            .await
+            .into_iter()
+            .find(|r| {
+                matches!(r.status, DropStatus::Failed(_))
+                    && matches!(r.payload, OfferPayload::Files { .. })
+            })
+            .expect("failed file offer record");
+        let OfferPayload::Files { files } = &record.payload else {
+            unreachable!()
+        };
+        let transfer_url = format!(
+            "http://{}/v1/transfers/{}/{}",
+            node.listen_addr, record.offer_id, files[0].id
+        );
+        assert_eq!(
+            client.get(&transfer_url).send().await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client.get(&pending_url).send().await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_file_offer_stops_serving_its_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sender = spawn_test_node("alpha", true, tmp.path().join("sender")).await;
+        let receiver_dir = tmp.path().join("receiver");
+        let mut trust = TrustStore::load_or_create(&receiver_dir).unwrap();
+        block_peer(&mut trust, &sender.identity);
+        let receiver = spawn_disk_node("receiver", &receiver_dir, false, false).await;
+
+        let src = tmp.path().join("rejected.txt");
+        fs::write(&src, b"blocked").await.unwrap();
+        let resp = sender
+            .send_files(receiver.listen_addr, "receiver".into(), vec![src])
+            .await
+            .unwrap();
+        assert_eq!(resp.status, OfferStatus::Rejected);
+
+        let record = sender
+            .records()
+            .await
+            .into_iter()
+            .find(|r| r.offer_id == resp.offer_id)
+            .expect("rejected file offer record");
+        let OfferPayload::Files { files } = &record.payload else {
+            unreachable!()
+        };
+        let client = build_http_client();
+        let transfer_url = format!(
+            "http://{}/v1/transfers/{}/{}",
+            sender.listen_addr, resp.offer_id, files[0].id
+        );
+        assert_eq!(
+            client.get(transfer_url).send().await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        let pending_url = format!("http://{}/v1/pending", sender.listen_addr);
+        assert_eq!(
+            client.get(pending_url).send().await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_file_offer_stops_serving_its_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sender = spawn_test_node("alpha", true, tmp.path().join("sender")).await;
+        let receiver = spawn_test_node("beta", true, tmp.path().join("receiver")).await;
+        let mut rx = sender.subscribe();
+
+        let src = tmp.path().join("done.txt");
+        fs::write(&src, b"done").await.unwrap();
+        let resp = sender
+            .send_files(receiver.listen_addr, "beta".into(), vec![src])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                rx.recv().await.unwrap(),
+                DropEvent::OutgoingTransferCompleted { offer_id } if offer_id == resp.offer_id
+            ) {}
+        })
+        .await
+        .unwrap();
+        assert!(sender.server_state.outgoing_files.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn running_node_reloads_trust_policies_from_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sender = spawn_test_node("sender", true, tmp.path().join("sender")).await;
+        let receiver_dir = tmp.path().join("receiver");
+        let receiver = spawn_disk_node("receiver", &receiver_dir, true, false).await;
+        let mut trust = TrustStore::load_or_create(&receiver_dir).unwrap();
+
+        block_peer(&mut trust, &sender.identity);
+        let blocked = sender
+            .send_text(receiver.listen_addr, "receiver".into(), "blocked".into())
+            .await
+            .unwrap();
+        assert_eq!(blocked.status, OfferStatus::Rejected);
+
+        trust.remove_peer(&sender.identity.device_id).unwrap();
+        let allowed = sender
+            .send_text(receiver.listen_addr, "receiver".into(), "allowed".into())
+            .await
+            .unwrap();
+        assert_eq!(allowed.status, OfferStatus::Accepted);
+    }
+
+    #[tokio::test]
+    async fn corrupt_trust_file_keeps_the_last_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sender = spawn_test_node("sender", true, tmp.path().join("sender")).await;
+        let receiver_dir = tmp.path().join("receiver");
+        let mut trust = TrustStore::load_or_create(&receiver_dir).unwrap();
+        block_peer(&mut trust, &sender.identity);
+        let receiver = spawn_disk_node("receiver", &receiver_dir, true, false).await;
+
+        fs::write(receiver_dir.join("trusted_peers.json"), b"{ broken")
+            .await
+            .unwrap();
+        let resp = sender
+            .send_text(
+                receiver.listen_addr,
+                "receiver".into(),
+                "still blocked".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, OfferStatus::Rejected);
+
+        #[cfg(unix)]
+        {
+            let path = receiver_dir.join("trusted_peers.json");
+            fs::remove_file(&path).await.unwrap();
+            std::os::unix::fs::symlink(tmp.path().join("gone"), &path).unwrap();
+            let resp = sender
+                .send_text(receiver.listen_addr, "receiver".into(), "blocked".into())
+                .await
+                .unwrap();
+            assert_eq!(resp.status, OfferStatus::Rejected);
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_accept_config_changes_apply_live_and_corrupt_config_prompts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sender = spawn_test_node("sender", true, tmp.path().join("sender")).await;
+        let receiver_dir = tmp.path().join("receiver");
+        let mut config = AppConfig::load(&receiver_dir).unwrap();
+        config.set("auto_accept", "false").unwrap();
+        config.save(&receiver_dir).unwrap();
+        let receiver = spawn_disk_node("receiver", &receiver_dir, false, true).await;
+
+        let pending = sender
+            .send_text(receiver.listen_addr, "receiver".into(), "prompt".into())
+            .await
+            .unwrap();
+        assert_eq!(pending.status, OfferStatus::Pending);
+
+        let mut config = AppConfig::load(&receiver_dir).unwrap();
+        config.set("auto_accept", "true").unwrap();
+        config.save(&receiver_dir).unwrap();
+        let accepted = sender
+            .send_text(receiver.listen_addr, "receiver".into(), "accept".into())
+            .await
+            .unwrap();
+        assert_eq!(accepted.status, OfferStatus::Accepted);
+
+        fs::write(AppConfig::path(&receiver_dir), "auto_accept = [")
+            .await
+            .unwrap();
+        let prompt_again = sender
+            .send_text(receiver.listen_addr, "receiver".into(), "corrupt".into())
+            .await
+            .unwrap();
+        assert_eq!(prompt_again.status, OfferStatus::Pending);
     }
 
     #[tokio::test]

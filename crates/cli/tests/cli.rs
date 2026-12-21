@@ -111,6 +111,7 @@ async fn start_receiver(
         download_dir,
         device_name: Some("receiver-test".into()),
         auto_accept_default: true,
+        auto_accept_from_config: false,
         ephemeral_identity,
         tailscale_discovery: false,
     })
@@ -807,6 +808,246 @@ async fn send_to_blocking_receiver_exits_with_code_4() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_no_wait_file_with_running_daemon_delivers_exact_bytes() {
+    let daemon_env = TestEnv::new();
+    let receiver_env = TestEnv::new();
+    let sender_env = TestEnv::new();
+    let daemon = start_ephemeral_node(
+        daemon_env.config_dir().to_path_buf(),
+        daemon_env.download_dir().to_path_buf(),
+        "no-wait-daemon",
+        true,
+    )
+    .await;
+    let receiver = start_ephemeral_node(
+        receiver_env.config_dir().to_path_buf(),
+        receiver_env.download_dir().to_path_buf(),
+        "no-wait-receiver",
+        true,
+    )
+    .await;
+    let mut rx = receiver.subscribe();
+    let socket_path = sender_env.config_dir().join("control.sock");
+    let handle = start_control_server(daemon.clone(), socket_path)
+        .await
+        .expect("start daemon control server");
+
+    let workdir = tempfile::tempdir().expect("create workdir");
+    let payload: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(workdir.path().join("relative.bin"), &payload).expect("write source file");
+    let addr = receiver.listen_addr.to_string();
+
+    let assert = sender_env
+        .cmd()
+        .current_dir(workdir.path())
+        .args(["send", addr.as_str(), "relative.bin", "--no-wait", "--json"])
+        .timeout(Duration::from_secs(10))
+        .assert()
+        .success();
+    let json = json_stdout(assert.get_output());
+    assert_eq!(json["status"], "accepted");
+    assert_eq!(json["kind"], "files");
+    assert_eq!(json["completed"].as_bool(), Some(false));
+    assert_eq!(json["bytes"].as_u64(), Some(payload.len() as u64));
+    Uuid::parse_str(json["offer_id"].as_str().expect("offer_id string"))
+        .expect("offer_id must be a UUID");
+
+    let saved_paths = wait_for_transfer_completed(&mut rx).await;
+    assert_eq!(
+        saved_paths,
+        vec![receiver_env.download_dir().join("relative.bin")]
+    );
+    assert_eq!(fs::read(&saved_paths[0]).expect("read saved file"), payload);
+    handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_no_wait_file_without_daemon_exits_6_and_sends_nothing() {
+    let sender_env = TestEnv::new();
+    let receiver_env = TestEnv::new();
+    let receiver = start_ephemeral_node(
+        receiver_env.config_dir().to_path_buf(),
+        receiver_env.download_dir().to_path_buf(),
+        "no-wait-no-daemon-receiver",
+        false,
+    )
+    .await;
+    let mut rx = receiver.subscribe();
+    let workdir = tempfile::tempdir().expect("create workdir");
+    fs::write(workdir.path().join("note.txt"), b"not sent").expect("write source file");
+    let addr = receiver.listen_addr.to_string();
+
+    let assert = sender_env
+        .cmd()
+        .current_dir(workdir.path())
+        .args(["send", addr.as_str(), "note.txt", "--no-wait", "--json"])
+        .timeout(Duration::from_secs(10))
+        .assert()
+        .failure()
+        .code(6)
+        .stdout(predicate::str::is_empty());
+    let output = assert.get_output();
+    let stderr = std::str::from_utf8(&output.stderr).expect("stderr UTF-8");
+    let envelope = json_error_envelope(stderr);
+    assert_eq!(envelope["error"]["code"], "unavailable");
+    assert!(envelope["error"]["hint"].is_string());
+    assert!(receiver.pending_incoming().await.is_empty());
+    assert!(rx.try_recv().is_err(), "receiver must not get an offer");
+
+    // Text travels inside the offer, so it needs no daemon.
+    sender_env
+        .cmd()
+        .args(["send", addr.as_str(), "--text", "hi", "--no-wait"])
+        .timeout(Duration::from_secs(10))
+        .assert()
+        .success();
+    assert_eq!(receiver.pending_incoming().await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_follows_config_auto_accept_live_unless_a_flag_pins_it() {
+    let sender_env = TestEnv::new();
+    let sender = start_ephemeral_node(
+        sender_env.config_dir().to_path_buf(),
+        sender_env.download_dir().to_path_buf(),
+        "policy-sender",
+        false,
+    )
+    .await;
+
+    use OfferStatus::{Accepted, Pending};
+    for (flag, with_true, with_false) in [
+        (None, Accepted, Pending),
+        (Some("--prompt"), Pending, Pending),
+        (Some("--auto-accept"), Accepted, Accepted),
+    ] {
+        let env = TestEnv::new();
+        let addr = SocketAddr::from(([127, 0, 0, 1], free_local_port()));
+        let mut daemon = isolated_child_command(&env)
+            .args(["daemon", "--bind", &addr.to_string()])
+            .args(flag)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start daemon");
+        wait_for_tcp_listener(addr).await;
+
+        for (value, expected) in [("true", with_true), ("false", with_false)] {
+            env.cmd()
+                .args(["config", "set", "auto_accept", value])
+                .assert()
+                .success();
+            let resp = sender
+                .send_text(addr, "daemon".into(), "hi".into())
+                .await
+                .expect("send text");
+            assert_eq!(resp.status, expected, "{flag:?} with auto_accept={value}");
+        }
+        daemon.kill().await.expect("stop daemon");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_no_wait_file_rejected_by_receiver_exits_4() {
+    let daemon_env = TestEnv::new();
+    let receiver_env = TestEnv::new();
+    let sender_env = TestEnv::new();
+    let daemon = start_ephemeral_node(
+        daemon_env.config_dir().to_path_buf(),
+        daemon_env.download_dir().to_path_buf(),
+        "no-wait-reject-daemon",
+        true,
+    )
+    .await;
+    let mut trust = TrustStore::load_or_create(receiver_env.config_dir()).unwrap();
+    trust
+        .set_peer(TrustedPeer {
+            device_id: daemon.identity.device_id.clone(),
+            name: daemon.identity.name.clone(),
+            public_key_b64: daemon.identity.public_key_b64(),
+            policy: TrustPolicy::Block,
+        })
+        .unwrap();
+    let receiver = start_receiver(
+        receiver_env.config_dir().to_path_buf(),
+        receiver_env.download_dir().to_path_buf(),
+        false,
+    )
+    .await;
+    let socket_path = sender_env.config_dir().join("control.sock");
+    let _handle = start_control_server(daemon, socket_path)
+        .await
+        .expect("start daemon control server");
+
+    let workdir = tempfile::tempdir().expect("create workdir");
+    fs::write(workdir.path().join("blocked.txt"), b"blocked").expect("write source file");
+    let addr = receiver.listen_addr.to_string();
+
+    let assert = sender_env
+        .cmd()
+        .current_dir(workdir.path())
+        .args(["send", addr.as_str(), "blocked.txt", "--no-wait", "--json"])
+        .timeout(Duration::from_secs(10))
+        .assert()
+        .failure()
+        .code(4)
+        .stdout(predicate::str::is_empty());
+    let output = assert.get_output();
+    let stderr = std::str::from_utf8(&output.stderr).expect("stderr UTF-8");
+    let envelope = json_error_envelope(stderr);
+    assert_eq!(envelope["error"]["code"], "offer_rejected");
+}
+
+#[test]
+fn send_no_wait_file_standalone_and_stdin_are_usage_errors() {
+    let env = TestEnv::new();
+    let workdir = tempfile::tempdir().expect("create workdir");
+    fs::write(workdir.path().join("note.txt"), b"x").expect("write source file");
+
+    let assert = env
+        .cmd()
+        .current_dir(workdir.path())
+        .args([
+            "send",
+            "127.0.0.1:1",
+            "note.txt",
+            "--no-wait",
+            "--standalone",
+            "--json",
+        ])
+        .assert()
+        .failure()
+        .code(2)
+        .stdout(predicate::str::is_empty());
+    let output = assert.get_output();
+    let stderr = std::str::from_utf8(&output.stderr).expect("stderr UTF-8");
+    let envelope = json_error_envelope(stderr);
+    assert_eq!(envelope["error"]["code"], "usage_error");
+    assert!(envelope["error"]["hint"].is_string());
+
+    let assert = env
+        .cmd()
+        .args([
+            "send",
+            "127.0.0.1:1",
+            "--filename",
+            "piped.bin",
+            "--no-wait",
+            "--json",
+        ])
+        .write_stdin(b"piped file")
+        .assert()
+        .failure()
+        .code(2)
+        .stdout(predicate::str::is_empty());
+    let output = assert.get_output();
+    let stderr = std::str::from_utf8(&output.stderr).expect("stderr UTF-8");
+    let envelope = json_error_envelope(stderr);
+    assert_eq!(envelope["error"]["code"], "usage_error");
+}
+
 #[test]
 fn service_install_dry_run_json_reports_unit_without_writing_real_unit() {
     let env = TestEnv::new();
@@ -1369,6 +1610,7 @@ async fn start_ephemeral_node(
         download_dir,
         device_name: Some(device_name.into()),
         auto_accept_default,
+        auto_accept_from_config: false,
         ephemeral_identity: true,
         tailscale_discovery: false,
     })

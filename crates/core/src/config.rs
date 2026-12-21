@@ -46,6 +46,35 @@ pub const CONFIG_KEYS: &[(&str, &str)] = &[
     ("cli.color", "ANSI color mode (auto|always|never)"),
 ];
 
+/// Read `path`, or `None` if it doesn't exist. A dangling symlink is an error: the settings it
+/// points to are unavailable, which must not look like nothing was ever configured.
+pub(crate) fn read_if_exists(path: &Path) -> std::io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Replace `path` in one step, so a concurrent reader never sees a half-written file. Follows
+/// symlinks and keeps the permissions of an existing file.
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut tmp = target.clone().into_os_string();
+    tmp.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let tmp = PathBuf::from(tmp);
+    let result = fs::write(&tmp, contents)
+        .and_then(|()| match fs::metadata(&target) {
+            Ok(meta) => fs::set_permissions(&tmp, meta.permissions()),
+            Err(_) => Ok(()),
+        })
+        .and_then(|()| fs::rename(&tmp, &target));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 impl AppConfig {
     pub fn path(config_dir: &Path) -> PathBuf {
         config_dir.join("config.toml")
@@ -53,11 +82,11 @@ impl AppConfig {
 
     pub fn load(config_dir: &Path) -> Result<Self> {
         let path = Self::path(config_dir);
-        if !path.exists() {
+        let Some(raw) =
+            read_if_exists(&path).with_context(|| format!("failed to read {}", path.display()))?
+        else {
             return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
+        };
         toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))
     }
 
@@ -66,7 +95,7 @@ impl AppConfig {
             .with_context(|| format!("failed to create {}", config_dir.display()))?;
         let path = Self::path(config_dir);
         let content = toml::to_string_pretty(self).context("failed to serialize config")?;
-        fs::write(&path, content).with_context(|| format!("failed to write {}", path.display()))
+        write_atomic(&path, &content).with_context(|| format!("failed to write {}", path.display()))
     }
 
     pub fn effective_port(&self) -> u16 {
@@ -278,5 +307,109 @@ mod tests {
         assert!(cfg.set("port", "0").is_err());
         assert!(cfg.set("cli.format", "xml").is_err());
         assert!(cfg.get("nonexistent").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_writes_follow_symlinks_keep_permissions_and_leave_no_temp_files() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        use crate::identity::{TrustPolicy, TrustStore, TrustedPeer};
+
+        let config_dir = tempfile::tempdir().unwrap();
+        let real_dir = tempfile::tempdir().unwrap();
+
+        let real_config = real_dir.path().join("config.toml");
+        fs::write(&real_config, "port = 1\n").unwrap();
+        fs::set_permissions(&real_config, fs::Permissions::from_mode(0o640)).unwrap();
+        let config_link = config_dir.path().join("config.toml");
+        symlink(&real_config, &config_link).unwrap();
+        let old_config_inode = fs::metadata(&real_config).unwrap().ino();
+
+        let mut cfg = AppConfig::default();
+        cfg.set("port", "8443").unwrap();
+        cfg.save(config_dir.path()).unwrap();
+
+        assert!(
+            fs::symlink_metadata(&config_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(AppConfig::load(config_dir.path()).unwrap().port, Some(8443));
+        assert_ne!(
+            fs::metadata(&real_config).unwrap().ino(),
+            old_config_inode,
+            "write must replace the file instead of truncating it in place"
+        );
+        assert_eq!(
+            fs::metadata(&real_config).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        let peer = |id: &str| TrustedPeer {
+            device_id: id.into(),
+            name: id.into(),
+            public_key_b64: String::new(),
+            policy: TrustPolicy::Prompt,
+        };
+        let mut seed = TrustStore::load_or_create(real_dir.path()).unwrap();
+        seed.set_peer(peer("peer-a")).unwrap();
+        let real_trust = real_dir.path().join("trusted_peers.json");
+        fs::set_permissions(&real_trust, fs::Permissions::from_mode(0o600)).unwrap();
+        let trust_link = config_dir.path().join("trusted_peers.json");
+        symlink(&real_trust, &trust_link).unwrap();
+        let old_trust_inode = fs::metadata(&real_trust).unwrap().ino();
+
+        let mut store = TrustStore::load_or_create(config_dir.path()).unwrap();
+        store.set_peer(peer("peer-b")).unwrap();
+
+        assert!(
+            fs::symlink_metadata(&trust_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(store.list().len(), 2);
+        assert_eq!(
+            TrustStore::load_or_create(real_dir.path())
+                .unwrap()
+                .list()
+                .len(),
+            2
+        );
+        assert_ne!(
+            fs::metadata(&real_trust).unwrap().ino(),
+            old_trust_inode,
+            "write must replace the file instead of truncating it in place"
+        );
+        assert_eq!(
+            fs::metadata(&real_trust).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let mut expected: Vec<String> = vec!["config.toml".into(), "trusted_peers.json".into()];
+        expected.sort();
+        for dir in [config_dir.path(), real_dir.path()] {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(
+                names,
+                expected,
+                "unexpected files left in {}",
+                dir.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_config_symlink_is_an_error_not_the_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("gone"), AppConfig::path(tmp.path())).unwrap();
+        assert!(AppConfig::load(tmp.path()).is_err());
     }
 }

@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::PROTOCOL_VERSION;
 use crate::client::{PORT_HEADER, pull_offer_files};
+use crate::config::AppConfig;
 use crate::identity::{DeviceIdentity, TrustPolicy, TrustStore};
 use crate::protocol::{
     DeviceInfo, DropEvent, GossipPeer, OfferPayload, OfferRequest, OfferResponse, OfferStatus,
@@ -43,6 +44,9 @@ pub struct ServerState {
     pub tailscale_user_id: Arc<RwLock<Option<u64>>>,
     pub download_dir: PathBuf,
     pub auto_accept_default: bool,
+    /// When set, `auto_accept` is read from this directory's `config.toml` for every offer
+    /// and `auto_accept_default` is ignored.
+    pub auto_accept_config_dir: Option<PathBuf>,
     pub trust_store: Arc<RwLock<TrustStore>>,
     pub outgoing_files: Arc<RwLock<HashMap<(Uuid, String), OutgoingFile>>>,
     /// Remaining file_ids per outgoing offer that have not been fully served yet.
@@ -56,7 +60,6 @@ pub struct ServerState {
     /// Unix epoch timestamp (ms) of the most recent outgoing transfer activity.
     pub last_outgoing_activity_ms: Arc<AtomicU64>,
     pub pending_incoming: Arc<RwLock<HashMap<Uuid, OfferRequest>>>,
-    pub pending_outgoing: Arc<RwLock<Vec<OfferRequest>>>,
     /// Peers this node knows about, served over `GET /v1/peers` for peer gossip.
     pub gossip_peers: Arc<RwLock<Vec<GossipPeer>>>,
     /// Taildrop endpoints that probed us (`GET /v1/info`), probed back on the next refresh.
@@ -88,6 +91,47 @@ pub(crate) fn unix_now_ms() -> u64 {
 }
 
 impl ServerState {
+    /// Policy for an offer from `device_id`, re-read from disk so `taildrop trust` and
+    /// `taildrop config` changes apply to a running node.
+    async fn policy_for_sender(&self, device_id: &str) -> TrustPolicy {
+        let known = {
+            let mut store = self.trust_store.write().await;
+            if let Err(err) = store.reload() {
+                warn!("failed to reload trust store, keeping the current policies: {err:#}");
+            }
+            store.policy_for(device_id)
+        };
+        known.unwrap_or_else(|| {
+            if self.auto_accept_unknown() {
+                TrustPolicy::AutoAccept
+            } else {
+                TrustPolicy::Prompt
+            }
+        })
+    }
+
+    fn auto_accept_unknown(&self) -> bool {
+        let Some(dir) = &self.auto_accept_config_dir else {
+            return self.auto_accept_default;
+        };
+        match AppConfig::load(dir) {
+            Ok(config) => config.effective_auto_accept(),
+            Err(err) => {
+                warn!("failed to read config, asking before accepting: {err:#}");
+                false
+            }
+        }
+    }
+
+    /// Stop serving an offer's files, once it failed, was rejected or fully arrived.
+    pub(crate) async fn discard_outgoing(&self, offer_id: Uuid) {
+        self.outgoing_files
+            .write()
+            .await
+            .retain(|(id, _), _| *id != offer_id);
+        self.outgoing_remaining.write().await.remove(&offer_id);
+    }
+
     pub(crate) fn enter_outgoing_transfer(&self) -> ActiveCounterGuard {
         ActiveCounterGuard::enter(&self.active_outgoing_streams)
     }
@@ -164,7 +208,6 @@ pub fn build_router(state: ServerState) -> Router {
             post(handle_transfer_complete),
         )
         .route("/v1/transfers/{offer_id}/{file_id}", get(handle_transfer))
-        .route("/v1/pending", get(handle_pending))
         .with_state(state)
 }
 
@@ -236,18 +279,7 @@ async fn handle_offer(
             .into_response();
     }
 
-    let policy = {
-        let store = state.trust_store.read().await;
-        store
-            .policy_for(&offer.sender_device_id)
-            .unwrap_or(if state.auto_accept_default {
-                TrustPolicy::AutoAccept
-            } else {
-                TrustPolicy::Prompt
-            })
-    };
-
-    match policy {
+    match state.policy_for_sender(&offer.sender_device_id).await {
         TrustPolicy::Block => (
             StatusCode::FORBIDDEN,
             Json(OfferResponse {
@@ -298,6 +330,7 @@ async fn handle_transfer_complete(
     State(state): State<ServerState>,
     AxumPath(offer_id): AxumPath<Uuid>,
 ) -> StatusCode {
+    state.discard_outgoing(offer_id).await;
     state.mark_outgoing_completed(offer_id).await;
     StatusCode::NO_CONTENT
 }
@@ -434,11 +467,6 @@ async fn handle_transfer(
         builder = builder.header(header::CONTENT_RANGE, content_range);
     }
     builder.body(Body::from_stream(tracked)).unwrap()
-}
-
-async fn handle_pending(State(state): State<ServerState>) -> Json<Vec<OfferRequest>> {
-    let list = state.pending_outgoing.read().await.clone();
-    Json(list)
 }
 
 async fn handle_peers(State(state): State<ServerState>) -> Json<Vec<GossipPeer>> {
