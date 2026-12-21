@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -186,94 +187,75 @@ fn check_config_dir_identity(ctx: &AppContext, args: &DoctorArgs) -> CheckResult
         };
     }
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        match fs::metadata(&identity_path) {
-            Ok(metadata) => {
-                let mode = metadata.permissions().mode() & 0o777;
-                if mode == 0o600 {
-                    CheckResult {
+    match fs::metadata(&identity_path) {
+        Ok(metadata) => {
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode == 0o600 {
+                CheckResult {
+                    id,
+                    name,
+                    status: "pass",
+                    detail: format!(
+                        "identity.json permissions are 0600 ({})",
+                        identity_path.display()
+                    ),
+                    fixable: false,
+                    fixed: false,
+                    hint: None,
+                }
+            } else if args.fix && !ctx.dry_run {
+                match fs::set_permissions(&identity_path, fs::Permissions::from_mode(0o600)) {
+                    Ok(()) => CheckResult {
                         id,
                         name,
                         status: "pass",
                         detail: format!(
-                            "identity.json permissions are 0600 ({})",
+                            "identity.json permissions fixed to 0600 ({})",
                             identity_path.display()
                         ),
-                        fixable: false,
-                        fixed: false,
+                        fixable: true,
+                        fixed: true,
                         hint: None,
-                    }
-                } else if args.fix && !ctx.dry_run {
-                    match fs::set_permissions(&identity_path, fs::Permissions::from_mode(0o600)) {
-                        Ok(()) => CheckResult {
-                            id,
-                            name,
-                            status: "pass",
-                            detail: format!(
-                                "identity.json permissions fixed to 0600 ({})",
-                                identity_path.display()
-                            ),
-                            fixable: true,
-                            fixed: true,
-                            hint: None,
-                        },
-                        Err(err) => CheckResult {
-                            id,
-                            name,
-                            status: "warn",
-                            detail: format!(
-                                "identity.json permissions are {mode:04o} (expected 0600) and could not be fixed: {err}"
-                            ),
-                            fixable: true,
-                            fixed: false,
-                            hint: Some(format!("chmod 600 {}", identity_path.display())),
-                        },
-                    }
-                } else {
-                    CheckResult {
+                    },
+                    Err(err) => CheckResult {
                         id,
                         name,
                         status: "warn",
                         detail: format!(
-                            "identity.json permissions are {mode:04o} (expected 0600) at {}",
-                            identity_path.display()
+                            "identity.json permissions are {mode:04o} (expected 0600) and could not be fixed: {err}"
                         ),
                         fixable: true,
                         fixed: false,
-                        hint: Some(format!(
-                            "run `taildrop doctor --fix` or `chmod 600 {}`",
-                            identity_path.display()
-                        )),
-                    }
+                        hint: Some(format!("chmod 600 {}", identity_path.display())),
+                    },
+                }
+            } else {
+                CheckResult {
+                    id,
+                    name,
+                    status: "warn",
+                    detail: format!(
+                        "identity.json permissions are {mode:04o} (expected 0600) at {}",
+                        identity_path.display()
+                    ),
+                    fixable: true,
+                    fixed: false,
+                    hint: Some(format!(
+                        "run `taildrop doctor --fix` or `chmod 600 {}`",
+                        identity_path.display()
+                    )),
                 }
             }
-            Err(err) => CheckResult {
-                id,
-                name,
-                status: "warn",
-                detail: format!("could not inspect {}: {err}", identity_path.display()),
-                fixable: false,
-                fixed: false,
-                hint: None,
-            },
         }
-    }
-    #[cfg(not(unix))]
-    {
-        CheckResult {
+        Err(err) => CheckResult {
             id,
             name,
-            status: "pass",
-            detail: format!(
-                "identity.json present at {} (permission check unsupported on this OS)",
-                identity_path.display()
-            ),
+            status: "warn",
+            detail: format!("could not inspect {}: {err}", identity_path.display()),
             fixable: false,
             fixed: false,
             hint: None,
-        }
+        },
     }
 }
 

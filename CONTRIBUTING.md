@@ -11,7 +11,7 @@ You need:
 - a recent stable Rust toolchain (the workspace uses edition 2024)
 - [Tailscale](https://tailscale.com), installed and signed in, to try real transfers between devices
 
-On Linux, the GUI also needs some system libraries:
+The GUI also needs some system libraries:
 
 ```sh
 # Debian / Ubuntu
@@ -34,7 +34,7 @@ The [README](README.md) covers the Android build (`scripts/build-android.sh`) an
 | --- | --- |
 | `crates/core` | `taildrop-core`: identity, trust store, signed offer protocol, HTTP server and client, Tailscale discovery, and the `TaildropNode` API. Most protocol and transfer changes land here. |
 | `crates/cli` | The `taildrop` binary. |
-| `crates/app` | The Rune GUI for desktop and Android. |
+| `crates/app` | The Rune GUI for Linux and Android. |
 | `crates/model` | A model-based test host used by [tear](https://github.com/anomalyco/tear). |
 | `android/` | Kotlin activity, foreground service and manifest for the Android build. |
 

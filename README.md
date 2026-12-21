@@ -4,7 +4,7 @@
 [![Latest release](https://img.shields.io/github/v/release/hvnxdr/taildrop)](https://github.com/hvnxdr/taildrop/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Pure P2P AirDrop / Quick Share over [Tailscale](https://tailscale.com) for Linux, macOS, Windows, and Android.
+Pure P2P AirDrop / Quick Share over [Tailscale](https://tailscale.com) for Linux and Android.
 
 No central server, no accounts, no pairing passwords. Every device has a persistent Ed25519 identity, offers are signed end-to-end, and file transfers resume over HTTP Range requests. Built in Rust with the [`anomalyco/rune`](https://github.com/anomalyco/rune) native UI toolkit.
 
@@ -15,8 +15,6 @@ No central server, no accounts, no pairing passwords. Every device has a persist
 | --- | --- |
 | Linux (x86_64) | Prebuilt release, installer, self-updating |
 | Android (arm64) | Prebuilt signed APK, self-updating |
-| macOS | Build from source |
-| Windows | Build from source |
 
 ## Install
 
@@ -35,7 +33,9 @@ curl -fsSL https://github.com/hvnxdr/taildrop/releases/latest/download/install.s
 
 **Android:** download `taildrop-arm64-v8a.apk` from the [latest release](https://github.com/hvnxdr/taildrop/releases/latest).
 
-**From source:** on Linux, `scripts/install-linux.sh` builds this checkout and installs it the same way. On macOS and Windows, build with `cargo build --release -p taildrop-app -p taildrop-cli` (see [Quick start](#quick-start)).
+**From source:** `scripts/install-linux.sh` builds this checkout and installs it the same way.
+
+Taildrop supports only Linux and Android, so the app can build on Linux-specific pieces such as systemd, XDG and Unix sockets. macOS and Windows aren't supported. The wire protocol doesn't depend on the OS, though, so either could come back later without breaking existing devices.
 
 ## How it works
 
@@ -58,11 +58,11 @@ curl -fsSL https://github.com/hvnxdr/taildrop/releases/latest/download/install.s
 | --- | --- |
 | `crates/core` | `taildrop-core`: device identity and trust store, signed offer protocol, HTTP server/client with Range resume, Tailscale peer discovery, and the `TaildropNode` API. |
 | `crates/cli` | `taildrop` binary: `status`, `peers`, `trust`, `config`, `send`, `daemon`, and `completions` subcommands with JSON/NDJSON/plain output, `--dry-run`, and stdin piping. |
-| `crates/app` | Rune GUI (`taildrop-app`) for Linux, macOS, Windows, and Android (`cdylib`). |
+| `crates/app` | Rune GUI (`taildrop-app`) for Linux and Android (`cdylib`). |
 | `crates/model` | Model-based test host for the offer lifecycle, run by `scripts/tear.sh`. |
 | `android/` | Android manifest, `TaildropActivity`, and `TaildropForegroundService`. |
 | `scripts/` | Zero-Gradle Android APK builder (`build-android.sh`), source installer (`install-linux.sh`), and test runner (`tear.sh`). |
-| `packaging/` | Background service templates for Linux and macOS. |
+| `packaging/` | Desktop icon and the `systemd --user` service template. |
 
 ## Quick start
 
@@ -97,7 +97,7 @@ Once installed (`cargo install --path crates/cli`), the binary is simply `taildr
 - `taildrop config [list|get <key>|set <key> <value>|unset <key>|path]` — inspect or change persistent settings such as `port`, `download_dir`, `auto_accept`, `default_peer`, `cli.format`, and `cli.color`.
 - `taildrop send [target] [items...] [--text <message>] [--url <url>] [--title <title>] [--filename <name>] [--port <port>] [--no-wait] [--timeout <secs>]` — send files, a link, text, or piped stdin to a peer hostname, Tailscale DNS name, or `ip[:port]`. The target falls back to your configured `default_peer`; a single `http(s)://` item or `--url` sends a link, and stdin can be piped as text (or as a file named with `--filename`, also used automatically for non-UTF-8 data). `--no-wait` returns without waiting for the receiver to finish downloading.
 - `taildrop daemon [--bind <addr:port>] [--port <port>] [--download-dir <dir>] [--prompt|--auto-accept]` — run the receiver daemon (alias `serve`). Binds to your Tailscale IPv4 on port `7331` by default, follows the configured auto-accept setting unless overridden, and saves files to `~/Downloads/Taildrop`.
-- `taildrop service [install [--port <port>] [--download-dir <dir>] [--prompt] [--no-tray]|uninstall|start|stop|restart|status|logs [-f] [-n <lines>]]` — manage the user-level background daemon service (`systemd --user` on Linux, LaunchAgent on macOS). `install` also starts the tray icon (`taildrop-app --background`) at login and right away, unless you pass `--no-tray`. `uninstall` removes both.
+- `taildrop service [install [--port <port>] [--download-dir <dir>] [--prompt] [--no-tray]|uninstall|start|stop|restart|status|logs [-f] [-n <lines>]]` — manage the user-level background daemon service (`systemd --user`). `install` also starts the tray icon (`taildrop-app --background`) at login and right away, unless you pass `--no-tray`. `uninstall` removes both.
 - `taildrop doctor [--fix]` — run local diagnostics (identity, config, Tailscale, and service) and optionally repair issues.
 - `taildrop update [--check] [--version <tag>]` — check for or install Taildrop updates from GitHub Releases, replacing the installed binaries in place.
 - `taildrop uninstall [--purge]` — remove installed binaries, desktop entry, icon, and background service. `--purge` also removes your identity and configuration directory.
@@ -112,7 +112,7 @@ Once installed (`cargo install --path crates/cli`), the binary is simply `taildr
 
 Global options include `--json` / `--format table|json|ndjson|plain` for machine-readable output, `--dry-run` to resolve the target and validate inputs without sending, `--config-dir <dir>`, `--standalone` to bypass any running local daemon, `--socket <path>` (or `TAILDROP_SOCKET`) to override the daemon control socket path, `--quiet`, `--verbose`, `--no-color`, and `--non-interactive` (alias `--yes`). `taildrop send` in plain format prints only the offer ID, so it can be captured in scripts (`id=$(taildrop send phone photo.jpg)`); `taildrop daemon --format ndjson` emits one JSON event per line on stdout.
 
-Identity is stored in `~/.config/taildrop/identity.json` (platform config dir on other OSes).
+Identity is stored in `~/.config/taildrop/identity.json`.
 
 ## Background autostart
 
@@ -120,7 +120,7 @@ The simplest setup is `taildrop service install`. It installs the daemon as a us
 
 The desktop app connects to a running daemon through its control socket. It doesn't start a second receiver. When the service is installed, the app only ever acts as a front end. If the daemon is down, the app waits for it instead of taking port 7331. Without the service, the app runs its own receiver as before.
 
-### Linux (`systemd --user`)
+### Manual `systemd --user` setup
 
 ```sh
 mkdir -p ~/.config/systemd/user
@@ -132,16 +132,6 @@ systemctl --user status taildrop.service
 ```
 
 Logs: `journalctl --user -u taildrop -f`.
-
-### macOS (`LaunchAgent`)
-
-```sh
-cp packaging/macos/dev.hvnxdr.taildrop.plist ~/Library/LaunchAgents/
-# Adjust ProgramArguments if `taildrop` is not at /usr/local/bin/taildrop
-launchctl load -w ~/Library/LaunchAgents/dev.hvnxdr.taildrop.plist
-```
-
-Logs: `/tmp/taildrop.out.log` and `/tmp/taildrop.err.log`.
 
 ## Android build & install
 

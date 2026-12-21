@@ -3,6 +3,7 @@
 //! drives the daemon over its control socket and never binds the Taildrop port itself.
 
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -11,22 +12,12 @@ use serde_json::{Value, json};
 
 use super::app::locate_app_binary;
 
-#[cfg(target_os = "macos")]
-const MACOS_TRAY_LABEL: &str = "dev.hvnxdr.taildrop.tray";
-
 /// Where the tray's login autostart entry lives.
 pub fn autostart_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)?;
-    #[cfg(target_os = "macos")]
-    {
-        Some(home.join(format!("Library/LaunchAgents/{MACOS_TRAY_LABEL}.plist")))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Some(home.join(".config/autostart/taildrop-tray.desktop"))
-    }
+    Some(home.join(".config/autostart/taildrop-tray.desktop"))
 }
 
 /// What installing the tray did, for the `service install` report.
@@ -107,7 +98,7 @@ pub fn install(dry_run: bool, disabled: bool) -> Result<TrayOutcome> {
                 "Taildrop is already open; restart it to switch it to the service".to_string(),
             );
         }
-        Some(false) => match launch_now(&app, &path) {
+        Some(false) => match launch_now(&app) {
             Ok(true) => outcome.launched = true,
             Ok(false) => {
                 outcome.note = Some("no graphical session; it starts at next login".to_string())
@@ -122,16 +113,16 @@ pub fn install(dry_run: bool, disabled: bool) -> Result<TrayOutcome> {
 /// After an update: start the tray again if its autostart entry is installed and no app is
 /// running, so updating doesn't leave the service without its icon. Returns whether it started.
 pub fn start_if_enabled() -> Result<bool> {
-    let Some(path) = autostart_path().filter(|path| path.exists()) else {
+    if !autostart_path().is_some_and(|path| path.exists()) {
         return Ok(false);
-    };
+    }
     let Some(app) = locate_app_binary() else {
         return Ok(false);
     };
     if app_running() != Some(false) {
         return Ok(false);
     }
-    launch_now(&app, &path)
+    launch_now(&app)
 }
 
 /// Remove the tray autostart entry. Returns whether one was there.
@@ -144,16 +135,6 @@ pub fn uninstall(dry_run: bool) -> Result<bool> {
     }
     if dry_run {
         return Ok(true);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("launchctl")
-            .arg("unload")
-            .arg("-w")
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
     }
     fs::remove_file(&path).with_context(|| format!("failed to remove {}", path.display()))?;
     Ok(true)
@@ -174,22 +155,7 @@ fn app_running() -> Option<bool> {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn launch_now(_app: &Path, plist: &Path) -> Result<bool> {
-    let status = Command::new("launchctl")
-        .arg("load")
-        .arg("-w")
-        .arg(plist)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .context("failed to run launchctl")?;
-    anyhow::ensure!(status.success(), "`launchctl load` failed: {status}");
-    Ok(true)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn launch_now(app: &Path, _entry: &Path) -> Result<bool> {
+fn launch_now(app: &Path) -> Result<bool> {
     let graphical = ["DISPLAY", "WAYLAND_DISPLAY"]
         .iter()
         .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()));
@@ -202,59 +168,13 @@ fn launch_now(app: &Path, _entry: &Path) -> Result<bool> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
+    command.process_group(0);
     command
         .spawn()
         .with_context(|| format!("failed to launch {}", app.display()))?;
     Ok(true)
 }
 
-#[cfg(target_os = "macos")]
-fn render(app: &Path) -> String {
-    let app = xml_escape(&app.display().to_string());
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
-<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
-<plist version=\"1.0\">
-<dict>
-    <key>Label</key>
-    <string>{MACOS_TRAY_LABEL}</string>
-
-    <key>ProgramArguments</key>
-    <array>
-        <string>{app}</string>
-        <string>--background</string>
-    </array>
-
-    <key>RunAtLoad</key>
-    <true/>
-
-    <key>LimitLoadToSessionType</key>
-    <string>Aqua</string>
-
-    <key>ProcessType</key>
-    <string>Interactive</string>
-</dict>
-</plist>
-"
-    )
-}
-
-#[cfg(target_os = "macos")]
-fn xml_escape(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
-#[cfg(not(target_os = "macos"))]
 fn render(app: &Path) -> String {
     format!(
         "[Desktop Entry]\n\
@@ -271,7 +191,6 @@ X-GNOME-Autostart-enabled=true\n",
 }
 
 /// Quote one argument for a desktop entry's `Exec` key (Desktop Entry Specification).
-#[cfg(not(target_os = "macos"))]
 fn desktop_exec_quote(arg: &str) -> String {
     let arg = arg.replace('%', "%%");
     let needs_quotes = arg.is_empty()
@@ -312,7 +231,7 @@ fn desktop_exec_quote(arg: &str) -> String {
     out.replace('\\', "\\\\")
 }
 
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

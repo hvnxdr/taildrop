@@ -12,13 +12,6 @@ use crate::cli::{ServiceArgs, ServiceCommand};
 use crate::commands::{AppContext, tray_autostart};
 use crate::exit::{CliError, CliResult};
 
-#[cfg(target_os = "macos")]
-const MACOS_LABEL: &str = "dev.hvnxdr.taildrop";
-#[cfg(target_os = "macos")]
-const MACOS_OUT_LOG: &str = "/tmp/taildrop.out.log";
-#[cfg(target_os = "macos")]
-const MACOS_ERR_LOG: &str = "/tmp/taildrop.err.log";
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UnitInfo {
     pub executable: Option<PathBuf>,
@@ -27,38 +20,12 @@ pub(crate) struct UnitInfo {
     pub prompt: bool,
 }
 
-fn platform_supported() -> bool {
-    cfg!(any(target_os = "linux", target_os = "macos"))
-}
-
 fn platform_name() -> &'static str {
-    #[cfg(target_os = "linux")]
-    {
-        "systemd"
-    }
-    #[cfg(target_os = "macos")]
-    {
-        "launchd"
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        "unsupported"
-    }
+    "systemd"
 }
 
 fn service_name() -> &'static str {
-    #[cfg(target_os = "linux")]
-    {
-        "taildrop.service"
-    }
-    #[cfg(target_os = "macos")]
-    {
-        "dev.hvnxdr.taildrop"
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        "taildrop"
-    }
+    "taildrop.service"
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -67,30 +34,19 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Path of the per-user service unit or launch agent plist, if supported.
+/// Path of the per-user systemd unit, if `HOME` is set.
 pub fn unit_file_path() -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        home_dir().map(|home| home.join(".config/systemd/user/taildrop.service"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        home_dir().map(|home| home.join("Library/LaunchAgents/dev.hvnxdr.taildrop.plist"))
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        None
-    }
+    home_dir().map(|home| home.join(".config/systemd/user/taildrop.service"))
 }
 
 fn unit_path_or_error() -> CliResult<PathBuf> {
     unit_file_path().ok_or_else(|| {
-        CliError::unavailable("background service management is supported on Linux and macOS")
+        CliError::unavailable("could not determine your home directory")
             .with_hint("set HOME to your user home directory")
     })
 }
 
-/// Whether the user-level service unit/plist is currently present on disk.
+/// Whether the user-level systemd unit is currently present on disk.
 pub fn is_service_installed() -> bool {
     unit_file_path().is_some_and(|path| path.exists())
 }
@@ -111,7 +67,6 @@ fn daemon_arg_strings(port: Option<u16>, download_dir: Option<&Path>, prompt: bo
     args
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
 fn systemd_escape(arg: &str) -> String {
     let escaped = arg.replace('%', "%%").replace('$', "$$");
     if escaped.is_empty()
@@ -135,27 +90,8 @@ fn systemd_escape(arg: &str) -> String {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn xml_escape(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
-fn xml_unescape(input: &str) -> String {
-    input
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-}
-
-#[cfg(any(not(target_os = "macos"), test))]
-fn render_systemd_unit(
+/// Render the systemd user unit that runs `exe` as the daemon.
+pub fn render_unit_for(
     exe: &Path,
     port: Option<u16>,
     download_dir: Option<&Path>,
@@ -184,78 +120,6 @@ RestartSec=5\n\
 [Install]\n\
 WantedBy=default.target\n"
     )
-}
-
-#[cfg(target_os = "macos")]
-fn render_plist(
-    exe: &Path,
-    port: Option<u16>,
-    download_dir: Option<&Path>,
-    prompt: bool,
-) -> String {
-    let mut args = vec![exe.display().to_string()];
-    args.extend(daemon_arg_strings(port, download_dir, prompt));
-    let program_args = args
-        .iter()
-        .map(|arg| format!("        <string>{}</string>", xml_escape(arg)))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let label = MACOS_LABEL;
-    let out_log = MACOS_OUT_LOG;
-    let err_log = MACOS_ERR_LOG;
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
-<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
-<plist version=\"1.0\">
-<dict>
-    <key>Label</key>
-    <string>{label}</string>
-
-    <key>ProgramArguments</key>
-    <array>
-{program_args}
-    </array>
-
-    <key>RunAtLoad</key>
-    <true/>
-
-    <key>KeepAlive</key>
-    <true/>
-
-    <key>ProcessType</key>
-    <string>Background</string>
-
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>RUST_LOG</key>
-        <string>info</string>
-    </dict>
-
-    <key>StandardOutPath</key>
-    <string>{out_log}</string>
-    <key>StandardErrorPath</key>
-    <string>{err_log}</string>
-</dict>
-</plist>
-"
-    )
-}
-
-/// Render a systemd user unit (Linux) or launch agent plist (macOS) for `exe`.
-pub fn render_unit_for(
-    exe: &Path,
-    port: Option<u16>,
-    download_dir: Option<&Path>,
-    prompt: bool,
-) -> String {
-    #[cfg(target_os = "macos")]
-    {
-        render_plist(exe, port, download_dir, prompt)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        render_systemd_unit(exe, port, download_dir, prompt)
-    }
 }
 
 fn parse_systemd_words(input: &str) -> Vec<String> {
@@ -320,38 +184,8 @@ fn parse_systemd_exec_start(content: &str) -> Vec<String> {
     Vec::new()
 }
 
-fn parse_plist_program_arguments(content: &str) -> Vec<String> {
-    let Some(key_pos) = content.find("<key>ProgramArguments</key>") else {
-        return Vec::new();
-    };
-    let rest = &content[key_pos..];
-    let Some(array_start) = rest.find("<array>") else {
-        return Vec::new();
-    };
-    let after_array = &rest[array_start + "<array>".len()..];
-    let Some(array_end) = after_array.find("</array>") else {
-        return Vec::new();
-    };
-    let array = &after_array[..array_end];
-    let mut args = Vec::new();
-    let mut remaining = array;
-    while let Some(start) = remaining.find("<string>") {
-        let after_start = &remaining[start + "<string>".len()..];
-        let Some(end) = after_start.find("</string>") else {
-            break;
-        };
-        args.push(xml_unescape(&after_start[..end]));
-        remaining = &after_start[end + "</string>".len()..];
-    }
-    args
-}
-
 pub(crate) fn parse_unit(content: &str) -> UnitInfo {
-    let args = if content.contains("<plist") || content.contains("ProgramArguments") {
-        parse_plist_program_arguments(content)
-    } else {
-        parse_systemd_exec_start(content)
-    };
+    let args = parse_systemd_exec_start(content);
     let mut info = UnitInfo::default();
     let mut iter = args.into_iter();
     info.executable = iter.next().map(PathBuf::from);
@@ -382,7 +216,6 @@ fn command_display(args: &[OsString]) -> String {
         .join(" ")
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn execute_checked(program: &str, args: &[OsString]) -> Result<()> {
     let output = Command::new(program)
         .args(args)
@@ -412,115 +245,42 @@ pub(crate) fn write_unit_file(path: &Path, content: &str) -> Result<()> {
 }
 
 pub(crate) fn reload_unit_config() -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        execute_checked(
-            "systemctl",
-            &[OsString::from("--user"), OsString::from("daemon-reload")],
-        )
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Ok(())
-    }
+    execute_checked(
+        "systemctl",
+        &[OsString::from("--user"), OsString::from("daemon-reload")],
+    )
 }
 
-fn install_platform(path: &Path) -> CliResult<()> {
-    #[cfg(target_os = "linux")]
-    {
-        let _ = path;
-        let reload = vec![OsString::from("--user"), OsString::from("daemon-reload")];
-        execute_checked("systemctl", &reload).map_err(|err| {
-            CliError::general(err)
-                .with_hint("ensure systemd user services are available (systemctl --user)")
-        })?;
-        let enable = vec![
-            OsString::from("--user"),
-            OsString::from("enable"),
-            OsString::from("--now"),
-            OsString::from("taildrop.service"),
-        ];
-        execute_checked("systemctl", &enable).map_err(|err| {
-            CliError::general(err)
-                .with_hint("ensure systemd user services are available (systemctl --user)")
-        })
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let plist = path.as_os_str().to_os_string();
-        let _ = execute_checked(
-            "launchctl",
-            &[
-                OsString::from("unload"),
-                OsString::from("-w"),
-                plist.clone(),
-            ],
-        );
-        execute_checked(
-            "launchctl",
-            &[OsString::from("load"), OsString::from("-w"), plist],
-        )
-        .map_err(|err| {
-            CliError::general(err).with_hint("check the launch agent plist and `launchctl list`")
-        })
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = path;
-        Err(CliError::unavailable(
-            "background service management is supported on Linux and macOS",
-        ))
-    }
+fn enable_unit() -> CliResult<()> {
+    reload_unit_config().map_err(|err| {
+        CliError::general(err)
+            .with_hint("ensure systemd user services are available (systemctl --user)")
+    })?;
+    let enable = vec![
+        OsString::from("--user"),
+        OsString::from("enable"),
+        OsString::from("--now"),
+        OsString::from("taildrop.service"),
+    ];
+    execute_checked("systemctl", &enable).map_err(|err| {
+        CliError::general(err)
+            .with_hint("ensure systemd user services are available (systemctl --user)")
+    })
 }
 
 fn run_action(action: &str) -> CliResult<()> {
-    #[cfg(target_os = "linux")]
-    {
-        let args = vec![
-            OsString::from("--user"),
-            OsString::from(action),
-            OsString::from("taildrop.service"),
-        ];
-        execute_checked("systemctl", &args).map_err(|err| {
-            CliError::general(err).with_hint(
-                "ensure the service is installed and systemd user services are available",
-            )
-        })
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let path = unit_path_or_error()?;
-        let plist = path.into_os_string();
-        match action {
-            "start" => execute_checked(
-                "launchctl",
-                &[OsString::from("load"), OsString::from("-w"), plist],
-            ),
-            "stop" => execute_checked("launchctl", &[OsString::from("unload"), plist]),
-            "restart" => {
-                let _ = execute_checked("launchctl", &[OsString::from("unload"), plist.clone()]);
-                execute_checked(
-                    "launchctl",
-                    &[OsString::from("load"), OsString::from("-w"), plist],
-                )
-            }
-            other => Err(anyhow!("unsupported service action '{other}'")),
-        }
-        .map_err(|err| {
-            CliError::general(err).with_hint("check launchd agents with `launchctl list`")
-        })
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = action;
-        Err(CliError::unavailable(
-            "background service management is supported on Linux and macOS",
-        ))
-    }
+    let args = vec![
+        OsString::from("--user"),
+        OsString::from(action),
+        OsString::from("taildrop.service"),
+    ];
+    execute_checked("systemctl", &args).map_err(|err| {
+        CliError::general(err)
+            .with_hint("ensure the service is installed and systemd user services are available")
+    })
 }
 
-#[cfg(target_os = "linux")]
-fn stop_disable_unit(_path: &Path) -> Result<()> {
+fn stop_disable_unit() {
     let _ = execute_checked(
         "systemctl",
         &[
@@ -537,78 +297,38 @@ fn stop_disable_unit(_path: &Path) -> Result<()> {
             OsString::from("taildrop.service"),
         ],
     );
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn stop_disable_unit(path: &Path) -> Result<()> {
-    let plist = path.as_os_str().to_os_string();
-    let _ = execute_checked(
-        "launchctl",
-        &[OsString::from("unload"), OsString::from("-w"), plist],
-    );
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn stop_disable_unit(_path: &Path) -> Result<()> {
-    Ok(())
 }
 
 fn reload_after_uninstall() {
-    #[cfg(target_os = "linux")]
-    {
-        let _ = execute_checked(
-            "systemctl",
-            &[OsString::from("--user"), OsString::from("daemon-reload")],
-        );
-    }
+    let _ = execute_checked(
+        "systemctl",
+        &[OsString::from("--user"), OsString::from("daemon-reload")],
+    );
 }
 
 /// Restart the installed user service, if present. Returns `Ok(true)` when a service was
 /// installed and would be (or was) restarted.
 pub fn restart_if_installed(dry_run: bool) -> Result<bool> {
-    if !platform_supported() || !is_service_installed() {
+    if !is_service_installed() {
         return Ok(false);
     }
     if dry_run {
         return Ok(true);
     }
-    #[cfg(target_os = "linux")]
-    {
-        execute_checked(
-            "systemctl",
-            &[
-                OsString::from("--user"),
-                OsString::from("restart"),
-                OsString::from("taildrop.service"),
-            ],
-        )?;
-        Ok(true)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let path = unit_file_path().ok_or_else(|| anyhow!("could not determine home directory"))?;
-        let plist = path.as_os_str().to_os_string();
-        let _ = execute_checked("launchctl", &[OsString::from("unload"), plist.clone()]);
-        execute_checked(
-            "launchctl",
-            &[OsString::from("load"), OsString::from("-w"), plist],
-        )?;
-        Ok(true)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        Ok(false)
-    }
+    execute_checked(
+        "systemctl",
+        &[
+            OsString::from("--user"),
+            OsString::from("restart"),
+            OsString::from("taildrop.service"),
+        ],
+    )?;
+    Ok(true)
 }
 
 /// Stop, disable, and remove the installed user service, if present. Returns `Ok(true)` when
 /// a service was installed.
 pub fn uninstall_if_installed(dry_run: bool) -> Result<bool> {
-    if !platform_supported() {
-        return Ok(false);
-    }
     tray_autostart::uninstall(dry_run)?;
     if !is_service_installed() {
         return Ok(false);
@@ -617,18 +337,13 @@ pub fn uninstall_if_installed(dry_run: bool) -> Result<bool> {
         return Ok(true);
     }
     let path = unit_file_path().ok_or_else(|| anyhow!("could not determine home directory"))?;
-    stop_disable_unit(&path)?;
+    stop_disable_unit();
     fs::remove_file(&path).with_context(|| format!("failed to remove {}", path.display()))?;
     reload_after_uninstall();
     Ok(true)
 }
 
 pub async fn run(ctx: &AppContext, args: ServiceArgs) -> CliResult<()> {
-    if !platform_supported() {
-        return Err(CliError::unavailable(
-            "background service management is supported on Linux and macOS",
-        ));
-    }
     match args.command.unwrap_or(ServiceCommand::Status) {
         ServiceCommand::Install {
             port,
@@ -672,7 +387,7 @@ fn install(
     if !ctx.dry_run {
         write_unit_file(&path, &content)
             .map_err(|err| CliError::general(err.context("failed to install service unit")))?;
-        install_platform(&path)?;
+        enable_unit()?;
     }
     // The service is up either way; a tray that can't be set up is reported, not fatal.
     let tray = tray_autostart::install(ctx.dry_run, no_tray).unwrap_or_else(|err| {
@@ -783,52 +498,23 @@ fn lifecycle(ctx: &AppContext, action: &str) -> CliResult<()> {
 }
 
 fn query_active_state() -> String {
-    #[cfg(target_os = "linux")]
+    match Command::new("systemctl")
+        .args(["--user", "is-active", "taildrop.service"])
+        .output()
     {
-        match Command::new("systemctl")
-            .args(["--user", "is-active", "taildrop.service"])
-            .output()
-        {
-            Ok(output) => {
-                let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if state.is_empty() {
-                    if output.status.success() {
-                        "active".to_string()
-                    } else {
-                        "inactive".to_string()
-                    }
+        Ok(output) => {
+            let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if state.is_empty() {
+                if output.status.success() {
+                    "active".to_string()
                 } else {
-                    state
+                    "inactive".to_string()
                 }
+            } else {
+                state
             }
-            Err(_) => "unavailable".to_string(),
         }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        match Command::new("launchctl")
-            .args(["list", "dev.hvnxdr.taildrop"])
-            .output()
-        {
-            Ok(output) if output.status.success() => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let has_pid = stdout.lines().any(|line| {
-                    let trimmed = line.trim();
-                    trimmed.starts_with("\"PID\"") && trimmed.contains('=')
-                });
-                if has_pid {
-                    "running".to_string()
-                } else {
-                    "loaded".to_string()
-                }
-            }
-            Ok(_) => "inactive".to_string(),
-            Err(_) => "unavailable".to_string(),
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        "unavailable".to_string()
+        Err(_) => "unavailable".to_string(),
     }
 }
 
@@ -851,7 +537,7 @@ fn status(ctx: &AppContext) -> CliResult<()> {
     } else {
         "not-installed".to_string()
     };
-    let active = matches!(state.as_str(), "active" | "running" | "loaded");
+    let active = state == "active";
     let path_display = path.display().to_string();
     let payload = json!({
         "action": "service_status",
@@ -879,54 +565,22 @@ fn status(ctx: &AppContext) -> CliResult<()> {
     print_payload(ctx, &payload, &pairs)
 }
 
-fn build_logs_command(follow: bool, lines: usize) -> CliResult<(String, Vec<OsString>)> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut args = vec![
-            OsString::from("--user"),
-            OsString::from("-u"),
-            OsString::from("taildrop"),
-            OsString::from("-n"),
-            OsString::from(lines.to_string()),
-        ];
-        if follow {
-            args.push(OsString::from("-f"));
-        }
-        Ok(("journalctl".to_string(), args))
+fn build_logs_command(follow: bool, lines: usize) -> (String, Vec<OsString>) {
+    let mut args = vec![
+        OsString::from("--user"),
+        OsString::from("-u"),
+        OsString::from("taildrop"),
+        OsString::from("-n"),
+        OsString::from(lines.to_string()),
+    ];
+    if follow {
+        args.push(OsString::from("-f"));
     }
-    #[cfg(target_os = "macos")]
-    {
-        const LOGS: [&str; 2] = [MACOS_OUT_LOG, MACOS_ERR_LOG];
-        let existing: Vec<&str> = LOGS
-            .iter()
-            .copied()
-            .filter(|path| Path::new(path).exists())
-            .collect();
-        let files: Vec<&str> = if existing.is_empty() {
-            LOGS.to_vec()
-        } else {
-            existing
-        };
-        let mut args = vec![OsString::from("-n"), OsString::from(lines.to_string())];
-        if follow {
-            args.push(OsString::from("-f"));
-        }
-        for file in files {
-            args.push(OsString::from(file));
-        }
-        Ok(("tail".to_string(), args))
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (follow, lines);
-        Err(CliError::unavailable(
-            "background service management is supported on Linux and macOS",
-        ))
-    }
+    ("journalctl".to_string(), args)
 }
 
 fn logs(ctx: &AppContext, follow: bool, lines: usize) -> CliResult<()> {
-    let (program, args) = build_logs_command(follow, lines)?;
+    let (program, args) = build_logs_command(follow, lines);
     if ctx.dry_run {
         let command = format!("{program} {}", command_display(&args));
         let payload = json!({

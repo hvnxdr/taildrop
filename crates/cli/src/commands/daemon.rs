@@ -75,7 +75,7 @@ pub async fn run(ctx: &AppContext, args: DaemonArgs) -> CliResult<()> {
     .await
     .map_err(CliError::general)?;
 
-    let control = if ctx.standalone || (!cfg!(unix) && ctx.socket.is_none()) {
+    let control = if ctx.standalone {
         None
     } else {
         let socket_path = ctx.control_socket_path();
@@ -109,24 +109,17 @@ pub async fn run(ctx: &AppContext, args: DaemonArgs) -> CliResult<()> {
 
     let mut rx = node.subscribe();
     let shutdown_signal = async {
-        #[cfg(unix)]
-        {
-            let mut sigterm =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = async {
-                    if let Some(ref mut s) = sigterm {
-                        s.recv().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {}
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
         }
     };
     tokio::pin!(shutdown_signal);
