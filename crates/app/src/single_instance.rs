@@ -80,10 +80,16 @@ pub(crate) fn claim(launch: &Launch) -> Claim {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::Duration;
 
     let path = socket_path();
-    if std::env::var_os(taildrop_core::updater::RELAUNCH_ENV).is_some() {
-        wait_for_previous_instance(&path);
+    if taildrop_core::updater::is_relaunched() {
+        wait_for_previous_instance(&path, Duration::from_secs(10));
+    } else if incumbent_binary_was_replaced(&path) {
+        // Pre-v0.1.11 updaters relaunch without `TAILDROP_RELAUNCHED=1` and exit immediately
+        // after spawning us. Give an exiting old instance a short window to release the socket
+        // without stalling manual launches against a long-lived tray app.
+        wait_for_previous_instance(&path, Duration::from_millis(500));
     }
     if let Ok(mut stream) = UnixStream::connect(&path) {
         match stream.write_all(launch.encode().as_bytes()) {
@@ -115,13 +121,62 @@ pub(crate) fn claim(launch: &Launch) -> Claim {
 
 /// After an in-app update the old process spawns us and then exits: wait for it to let go
 /// of the socket instead of handing our launch back to it.
-fn wait_for_previous_instance(path: &std::path::Path) {
+fn wait_for_previous_instance(path: &std::path::Path, max_wait: std::time::Duration) {
     use std::time::{Duration, Instant};
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + max_wait;
     while std::os::unix::net::UnixStream::connect(path).is_ok() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Whether the process currently listening on `path` is executing a replaced/deleted copy of
+/// our own executable (e.g. a pre-v0.1.11 updater that relaunched us without `TAILDROP_RELAUNCHED`).
+#[cfg(target_os = "linux")]
+fn incumbent_binary_was_replaced(path: &std::path::Path) -> bool {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixStream;
+
+    let Ok(stream) = UnixStream::connect(path) else {
+        return false;
+    };
+    let Ok(current_exe) = std::env::current_exe() else {
+        return false;
+    };
+    let pid = (|| {
+        stream.set_nonblocking(true).ok()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .ok()?;
+        let _guard = rt.enter();
+        let async_stream = tokio::net::UnixStream::from_std(stream).ok()?;
+        async_stream.peer_cred().ok()?.pid()
+    })();
+    let Some(pid) = pid else {
+        return false;
+    };
+    let Ok(link) = std::fs::read_link(format!("/proc/{pid}/exe")) else {
+        return false;
+    };
+    let Some(stripped) = link.as_os_str().as_bytes().strip_suffix(b" (deleted)") else {
+        return false;
+    };
+    let orig = PathBuf::from(OsStr::from_bytes(stripped));
+    orig == current_exe
+        || match (
+            std::fs::canonicalize(&orig),
+            std::fs::canonicalize(&current_exe),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn incumbent_binary_was_replaced(_path: &std::path::Path) -> bool {
+    false
 }
 
 impl Primary {

@@ -72,6 +72,10 @@ pub struct DaemonStatus {
     /// This device's Tailscale IPv4 address, when the daemon can see one.
     #[serde(default)]
     pub tailscale_ip: Option<Ipv4Addr>,
+    /// Live transfers currently in flight (incoming pulls, outgoing streams, inter-file gaps,
+    /// or recent outgoing file offers awaiting receiver approval). `None` for older daemons.
+    #[serde(default)]
+    pub active_transfers: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -442,6 +446,7 @@ async fn handle_control_request(node: &TaildropNode, request: ControlRequest) ->
                 history_count: node.records().await.len(),
                 peer_count: node.peers().await.len(),
                 tailscale_ip: node.tailscale_ip().await,
+                active_transfers: Some(node.active_transfers_count().await),
             };
             Ok(serde_json::to_value(status)?)
         }
@@ -528,6 +533,7 @@ async fn write_control_event(writer: &mut OwnedWriteHalf, event: &ControlEvent) 
 pub struct ControlClient {
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
+    peer_pid: Option<i32>,
 }
 
 #[cfg(unix)]
@@ -539,11 +545,18 @@ impl ControlClient {
                 socket_path.display()
             )
         })?;
+        let peer_pid = stream.peer_cred().ok().and_then(|cred| cred.pid());
         let (read_half, write_half) = stream.into_split();
         Ok(Self {
             reader: BufReader::new(read_half),
             writer: write_half,
+            peer_pid,
         })
+    }
+
+    /// Process ID of the peer daemon on this Unix control socket, when reported by the OS.
+    pub fn peer_pid(&self) -> Option<i32> {
+        self.peer_pid
     }
 
     async fn request<T: serde::de::DeserializeOwned>(
@@ -697,6 +710,10 @@ impl ControlClient {
         Err(unsupported_control_error())
     }
 
+    pub fn peer_pid(&self) -> Option<i32> {
+        None
+    }
+
     pub async fn status(&mut self) -> Result<DaemonStatus> {
         Err(unsupported_control_error())
     }
@@ -811,6 +828,8 @@ mod tests {
         let mut client = ControlClient::connect(&socket_path)
             .await
             .expect("connect control client");
+        #[cfg(target_os = "linux")]
+        assert_eq!(client.peer_pid(), Some(std::process::id() as i32));
 
         let status = client.status().await.unwrap();
         assert_eq!(status.device_name, "receiver");

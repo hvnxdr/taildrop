@@ -17,6 +17,15 @@ use tokio::io::AsyncWriteExt;
 /// Set on the app an in-app update relaunches, so it waits for the old process to exit.
 pub const RELAUNCH_ENV: &str = "TAILDROP_RELAUNCHED";
 
+/// Whether this process was relaunched by an in-app update (`TAILDROP_RELAUNCHED=1`).
+pub fn is_relaunched() -> bool {
+    is_relaunched_value(std::env::var_os(RELAUNCH_ENV).as_deref())
+}
+
+fn is_relaunched_value(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
 const RELEASES_LATEST_URL: &str = "https://api.github.com/repos/hvnxdr/taildrop/releases/latest";
 const RELEASES_TAG_URL: &str = "https://api.github.com/repos/hvnxdr/taildrop/releases/tags";
 
@@ -232,8 +241,21 @@ pub async fn download_and_install<F>(
     current_version: &str,
     update: &AvailableUpdate,
     mode: InstallMode,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<String>
+where
+    F: FnMut(u64, u64) + Send,
+{
+    let final_path = download_update(current_version, update, on_progress).await?;
+    install_downloaded_update(final_path, mode, &update.version).await
+}
+
+/// Download an update archive to disk while reporting progress, without installing it yet.
+pub async fn download_update<F>(
+    current_version: &str,
+    update: &AvailableUpdate,
+    mut on_progress: F,
+) -> Result<PathBuf>
 where
     F: FnMut(u64, u64) + Send,
 {
@@ -294,8 +316,16 @@ where
 
     let _ = tokio::fs::remove_file(&final_path).await;
     tokio::fs::rename(&part_path, &final_path).await?;
+    Ok(final_path)
+}
 
-    apply_downloaded_update(final_path, mode, &update.version).await
+/// Apply an update archive previously fetched with [`download_update`].
+pub async fn install_downloaded_update(
+    archive_path: PathBuf,
+    mode: InstallMode,
+    version: &str,
+) -> Result<String> {
+    apply_downloaded_update(archive_path, mode, version).await
 }
 
 fn download_target_paths() -> Result<(PathBuf, PathBuf)> {
@@ -598,5 +628,17 @@ mod tests {
         assert!(normalize_tag("").is_err());
         assert!(normalize_tag("   ").is_err());
         assert!(normalize_tag("v").is_err());
+    }
+
+    #[test]
+    fn relaunch_marker_requires_exact_one() {
+        use std::ffi::OsStr;
+
+        assert!(is_relaunched_value(Some(OsStr::new("1"))));
+        assert!(!is_relaunched_value(None));
+        assert!(!is_relaunched_value(Some(OsStr::new(""))));
+        assert!(!is_relaunched_value(Some(OsStr::new("0"))));
+        assert!(!is_relaunched_value(Some(OsStr::new("true"))));
+        assert!(!is_relaunched_value(Some(OsStr::new(" 1 "))));
     }
 }

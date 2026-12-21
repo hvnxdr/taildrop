@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
@@ -25,7 +26,7 @@ use crate::protocol::{
     OfferStatus, PeerStatus,
 };
 use crate::saved_peers::{SavedPeer, SavedPeersStore};
-use crate::server::{OutgoingFile, ServerState, start_server};
+use crate::server::{OutgoingFile, ServerState, start_server, unix_now_ms};
 use crate::tailscale::{TailscaleStatus, detect_tailscale_ipv4, discover_status};
 
 #[derive(Clone, Debug)]
@@ -170,6 +171,9 @@ impl TaildropNode {
             outgoing_files: Arc::new(RwLock::new(HashMap::new())),
             outgoing_remaining: Arc::new(RwLock::new(HashMap::new())),
             completed_outgoing: Arc::new(RwLock::new(HashSet::new())),
+            active_incoming_pulls: Arc::new(AtomicUsize::new(0)),
+            active_outgoing_streams: Arc::new(AtomicUsize::new(0)),
+            last_outgoing_activity_ms: Arc::new(AtomicU64::new(0)),
             pending_incoming: Arc::new(RwLock::new(HashMap::new())),
             pending_outgoing: Arc::new(RwLock::new(Vec::new())),
             gossip_peers: Arc::new(RwLock::new(Vec::new())),
@@ -349,6 +353,59 @@ impl TaildropNode {
                 .then_with(|| a.offer_id.cmp(&b.offer_id))
         });
         offers
+    }
+
+    /// Count of live transfers currently in flight on this node:
+    /// - active incoming file pulls
+    /// - active outgoing file preparations/dispatches and HTTP file streams
+    /// - inter-file gap (within 60 s of the last outgoing file activity while files remain in
+    ///   `outgoing_remaining`, covering receiver SHA-256 hashing of multi-GB files between files
+    ///   and initial pull startup right after an offer is accepted)
+    /// - recent outgoing file offers awaiting receiver approval (within 5 minutes), since
+    ///   restarting clears the sender's in-memory file mappings.
+    pub async fn active_transfers_count(&self) -> usize {
+        const INTER_FILE_GAP_MS: u64 = 60_000;
+        const OUTGOING_PENDING_FILE_WINDOW_SECS: u64 = 300;
+
+        let incoming = self
+            .server_state
+            .active_incoming_pulls
+            .load(Ordering::Acquire);
+        let outgoing_streams = self
+            .server_state
+            .active_outgoing_streams
+            .load(Ordering::Acquire);
+        let in_inter_file_gap = if outgoing_streams == 0
+            && !self.server_state.outgoing_remaining.read().await.is_empty()
+        {
+            let last_ms = self
+                .server_state
+                .last_outgoing_activity_ms
+                .load(Ordering::Acquire);
+            last_ms > 0 && unix_now_ms().saturating_sub(last_ms) <= INTER_FILE_GAP_MS
+        } else {
+            false
+        };
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let pending_outgoing_files = {
+            let remaining = self.server_state.outgoing_remaining.read().await;
+            let records = self.records.read().await;
+            records
+                .iter()
+                .filter(|r| {
+                    r.direction == DropDirection::Outgoing
+                        && matches!(r.status, DropStatus::PendingApproval)
+                        && matches!(r.payload, OfferPayload::Files { .. })
+                        && remaining.contains_key(&r.offer_id)
+                        && now_secs.saturating_sub(r.timestamp_unix)
+                            <= OUTGOING_PENDING_FILE_WINDOW_SECS
+                })
+                .count()
+        };
+        incoming + outgoing_streams + usize::from(in_inter_file_gap) + pending_outgoing_files
     }
 
     pub async fn tailscale_ip(&self) -> Option<Ipv4Addr> {
@@ -810,6 +867,9 @@ impl TaildropNode {
         if items.is_empty() {
             return Err(anyhow!("no files provided"));
         }
+        // Keep the node marked active while hashing files and dispatching the offer so an
+        // in-app update cannot restart the daemon mid-send.
+        let _send_guard = self.server_state.enter_outgoing_transfer();
         let mut metas = Vec::with_capacity(items.len());
         let mut prepared = Vec::with_capacity(items.len());
         let mut remaining = HashSet::with_capacity(items.len());
@@ -883,10 +943,25 @@ impl TaildropNode {
 
         match resp {
             Ok(ok) => {
+                let is_files = matches!(offer.payload, OfferPayload::Files { .. });
                 let status = match ok.status {
-                    OfferStatus::Accepted => DropStatus::Completed,
+                    OfferStatus::Accepted => {
+                        if is_files {
+                            self.server_state.touch_outgoing_activity();
+                        }
+                        DropStatus::Completed
+                    }
                     OfferStatus::Pending => DropStatus::PendingApproval,
-                    OfferStatus::Rejected => DropStatus::Rejected,
+                    OfferStatus::Rejected => {
+                        if is_files {
+                            self.server_state
+                                .outgoing_remaining
+                                .write()
+                                .await
+                                .remove(&offer.offer_id);
+                        }
+                        DropStatus::Rejected
+                    }
                 };
                 self.records.write().await.insert(
                     0,
