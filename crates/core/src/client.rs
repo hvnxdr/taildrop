@@ -163,7 +163,7 @@ async fn pull_single_file(
     if status == reqwest::StatusCode::CONFLICT {
         let _ = fs::remove_file(&part_path).await;
         return Err(anyhow!(
-            "{safe_name}: the sender's file changed since it was offered"
+            "{safe_name}: the sender's file shrank since it was offered"
         ));
     }
     if !status.is_success() {

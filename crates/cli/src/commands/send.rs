@@ -292,7 +292,7 @@ pub async fn run(ctx: &AppContext, mut args: SendArgs) -> CliResult<()> {
     };
     let resp = send_result.map_err(|err| {
         if err.is::<OfferTooLarge>() {
-            return CliError::usage(err.to_string()).with_hint("send it as a file instead");
+            return CliError::usage(err.to_string());
         }
         CliError::unreachable(format!(
             "failed to reach {} ({peer_addr}): {err:#}",

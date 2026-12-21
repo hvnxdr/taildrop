@@ -879,6 +879,25 @@ impl TaildropNode {
         // Keep the node marked active while hashing files and dispatching the offer so an
         // in-app update cannot restart the daemon mid-send.
         let _send_guard = self.server_state.enter_outgoing_transfer();
+        let sender_base_url = self.sender_base_url_for(peer_addr).await;
+
+        // Refuse a list that is too long before spending minutes hashing it.
+        let mut unhashed = Vec::with_capacity(items.len());
+        for (path, name) in &items {
+            unhashed.push(FileMeta {
+                id: Uuid::nil().to_string(),
+                name: name.clone(),
+                size: fs::metadata(path).await.map_or(0, |meta| meta.len()),
+                sha256: Some("0".repeat(64)),
+            });
+        }
+        OfferRequest::new_signed(
+            &self.identity,
+            sender_base_url.clone(),
+            OfferPayload::Files { files: unhashed },
+        )?
+        .check_size()?;
+
         let mut metas = Vec::with_capacity(items.len());
         let mut prepared = Vec::with_capacity(items.len());
         let mut remaining = HashSet::with_capacity(items.len());
@@ -910,7 +929,6 @@ impl TaildropNode {
         }
 
         let payload = OfferPayload::Files { files: metas };
-        let sender_base_url = self.sender_base_url_for(peer_addr).await;
         let offer = OfferRequest::new_signed(&self.identity, sender_base_url, payload)?;
         offer.check_size()?;
         {
@@ -2030,60 +2048,84 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_file_resized_after_the_offer_is_not_served() {
+    async fn a_grown_file_arrives_as_offered_and_a_shrunk_one_fails() {
         let tmp = tempfile::tempdir().unwrap();
         let sender = spawn_test_node("alpha", true, tmp.path().join("sender")).await;
         let receiver = spawn_test_node("beta", false, tmp.path().join("receiver")).await;
         let mut rx = receiver.subscribe();
 
         let src = tmp.path().join("log.txt");
-        for contents in ["grown past it", "shrunk"] {
+        for (now, arrives) in [("as offered, and more", true), ("shrunk", false)] {
             fs::write(&src, b"as offered").await.unwrap();
             let resp = sender
                 .send_files(receiver.listen_addr, "beta".into(), vec![src.clone()])
                 .await
                 .unwrap();
-            fs::write(&src, contents).await.unwrap();
+            fs::write(&src, now).await.unwrap();
             receiver.accept_offer(resp.offer_id).await.unwrap();
-            let error = tokio::time::timeout(Duration::from_secs(5), async {
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    if let DropEvent::TransferFailed { error, .. } = rx.recv().await.unwrap() {
-                        return error;
+                    match rx.recv().await.unwrap() {
+                        DropEvent::TransferCompleted { saved_paths, .. } => return Ok(saved_paths),
+                        DropEvent::TransferFailed { error, .. } => return Err(error),
+                        _ => {}
                     }
                 }
             })
             .await
             .unwrap();
-            assert!(error.contains("changed since it was offered"), "{error}");
+            if arrives {
+                let saved = fs::read(&result.unwrap()[0]).await.unwrap();
+                assert_eq!(saved, b"as offered");
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.contains("shrank since it was offered"), "{error}");
+            }
         }
     }
 
     #[tokio::test]
-    async fn oversized_offers_are_refused_by_sender_and_receiver() {
+    async fn oversized_offers_are_refused_before_sending() {
         let tmp = tempfile::tempdir().unwrap();
-        let sender = spawn_test_node("alpha", true, tmp.path().join("sender")).await;
-        let receiver = spawn_test_node("beta", true, tmp.path().join("receiver")).await;
-        let text = "a".repeat(MAX_OFFER_BYTES);
+        let sender = spawn_test_node("alpha", true, tmp.path().to_path_buf()).await;
+        let addr = free_loopback_addr();
 
         let err = sender
-            .send_text(receiver.listen_addr, "beta".into(), text.clone())
+            .send_text(addr, "beta".into(), "a".repeat(MAX_OFFER_BYTES))
             .await
             .unwrap_err();
         assert!(err.is::<OfferTooLarge>(), "{err:#}");
-        assert!(sender.records().await.is_empty());
+        assert!(err.to_string().contains("as a file"), "{err}");
 
-        // An older sender has no limit of its own.
-        let offer = OfferRequest::new_signed(
-            &sender.identity,
-            "http://127.0.0.1:1".into(),
-            OfferPayload::Text { text },
-        )
-        .unwrap();
-        let resp = send_offer(&build_http_client(), receiver.listen_addr, &offer)
+        // The files don't exist, so reaching the hashing step would fail differently.
+        let items = vec![(PathBuf::from("/nonexistent"), "n".repeat(200)); 8000];
+        let err = sender
+            .send_files_named(addr, "beta".into(), items)
+            .await
+            .unwrap_err();
+        assert!(err.is::<OfferTooLarge>(), "{err:#}");
+        assert!(err.to_string().contains("fewer files"), "{err}");
+        assert!(sender.records().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_largest_offer_is_accepted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sender = spawn_test_node("alpha", true, tmp.path().join("sender")).await;
+        let receiver = spawn_test_node("beta", true, tmp.path().join("receiver")).await;
+        let base_url = sender.sender_base_url_for(receiver.listen_addr).await;
+        let offer = |len| {
+            let payload = OfferPayload::Text {
+                text: "a".repeat(len),
+            };
+            OfferRequest::new_signed(&sender.identity, base_url.clone(), payload).unwrap()
+        };
+        let envelope = serde_json::to_vec(&offer(0)).unwrap().len();
+        let largest = offer(MAX_OFFER_BYTES - envelope);
+        largest.check_size().unwrap();
+        let resp = send_offer(&build_http_client(), receiver.listen_addr, &largest)
             .await
             .unwrap();
-        assert_eq!(resp.status, OfferStatus::Rejected);
-        assert!(resp.message.unwrap().contains("512.0 KB"));
-        assert!(receiver.records().await.is_empty());
+        assert_eq!(resp.status, OfferStatus::Accepted);
     }
 }

@@ -105,7 +105,7 @@ async fn accept_or_reject(
     let mut client = connect_client(ctx).await?;
 
     let single = offer_id.is_some();
-    let ids: Vec<Uuid> = if all {
+    let mut ids: Vec<Uuid> = if all {
         let values = fetch_inbox(&mut client).await?;
         values.iter().filter_map(extract_offer_uuid).collect()
     } else {
@@ -143,8 +143,9 @@ async fn accept_or_reject(
         }
     };
 
-    if !ctx.dry_run {
-        for id in &ids {
+    let mut done = 0;
+    while !ctx.dry_run && done < ids.len() {
+        for id in &ids[done..] {
             let result = if action == "accept" {
                 client.accept_offer(*id).await
             } else {
@@ -155,6 +156,17 @@ async fn accept_or_reject(
                     err.context(format!("failed to {action} offer {id}")),
                 ));
             }
+        }
+        done = ids.len();
+        if all {
+            // Several huge offers don't fit in one listing; the rest show up now.
+            let values = fetch_inbox(&mut client).await?;
+            let more: Vec<Uuid> = values
+                .iter()
+                .filter_map(extract_offer_uuid)
+                .filter(|id| !ids.contains(id))
+                .collect();
+            ids.extend(more);
         }
     }
 

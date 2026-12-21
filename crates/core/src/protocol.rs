@@ -64,21 +64,26 @@ impl OfferPayload {
     }
 }
 
-/// Largest offer (text, link or file list), measured as JSON, that a node sends or accepts.
-/// Offers are relayed over the control socket, whose frames are capped at 1 MiB, so this
-/// leaves room for a history record's other fields.
-pub const MAX_OFFER_BYTES: usize = 512 * 1024;
+/// Largest offer (text, link or file list), measured as JSON, that a node sends. Receivers
+/// refuse a bigger request: this is axum's default body limit.
+pub const MAX_OFFER_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct OfferTooLarge {
     pub bytes: usize,
+    pub files: bool,
 }
 
 impl std::fmt::Display for OfferTooLarge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (what, advice) = if self.files {
+            ("file list", "send fewer files at a time, or an archive")
+        } else {
+            ("text or link", "send it as a file instead")
+        };
         write!(
             f,
-            "too large to send: the text, link or file list takes {} as an offer, the limit is {}",
+            "too large to send: the {what} takes {}, the limit is {}; {advice}",
             format_bytes(self.bytes as u64),
             format_bytes(MAX_OFFER_BYTES as u64)
         )
@@ -131,7 +136,8 @@ impl OfferRequest {
     pub fn check_size(&self) -> Result<()> {
         let bytes = serde_json::to_vec(self)?.len();
         if bytes > MAX_OFFER_BYTES {
-            return Err(OfferTooLarge { bytes }.into());
+            let files = matches!(self.payload, OfferPayload::Files { .. });
+            return Err(OfferTooLarge { bytes, files }.into());
         }
         Ok(())
     }
