@@ -676,7 +676,7 @@ fn handle_command(
 
                 let progress_app = app.clone();
                 let version = update.version.clone();
-                let archive_path = match crate::updater::download_update(
+                let downloaded_update = match crate::updater::download_update(
                     &current_version,
                     &update,
                     move |downloaded, total| {
@@ -693,7 +693,7 @@ fn handle_command(
                 )
                 .await
                 {
-                    Ok(path) => path,
+                    Ok(downloaded) => downloaded,
                     Err(err) => {
                         let message = format!("Update failed: {err}");
                         tracing::warn!("{message}");
@@ -709,7 +709,7 @@ fn handle_command(
                 // Re-check right before installing/relaunching so transfers or pending drops
                 // that arrived during the download are not aborted.
                 if let Some(block) = check_update_active_work(&backend).await {
-                    let _ = tokio::fs::remove_file(&archive_path).await;
+                    downloaded_update.discard();
                     app.update(move |s, tx| {
                         tx.instant();
                         s.update_download = None;
@@ -718,7 +718,8 @@ fn handle_command(
                     return;
                 }
 
-                match crate::updater::install_downloaded_update(archive_path, &update.version).await
+                match crate::updater::install_downloaded_update(downloaded_update, &update.version)
+                    .await
                 {
                     Ok(msg) => {
                         app.update(move |s, tx| {
