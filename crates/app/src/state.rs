@@ -101,7 +101,7 @@ pub(crate) enum NoticeKind {
     Error,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Notice {
     pub(crate) kind: NoticeKind,
     pub(crate) text: String,
@@ -449,6 +449,31 @@ pub(crate) fn toggle_settings(s: &mut State) {
         s.settings_open = false;
     } else {
         open_settings(s);
+    }
+}
+
+pub(crate) fn set_connection_wait_notice(
+    s: &mut State,
+    message: String,
+    protected_notice: Option<&str>,
+) {
+    s.listening = false;
+    let is_protected = protected_notice.is_some_and(|protected| {
+        s.notice
+            .as_ref()
+            .is_some_and(|current| current.text == protected)
+    });
+    if !is_protected {
+        s.notice = Some(Notice::info(message));
+    }
+}
+
+pub(crate) fn clear_connection_wait_notice(s: &mut State, expected: &str) {
+    if s.notice
+        .as_ref()
+        .is_some_and(|n| n.kind == NoticeKind::Info && n.text == expected)
+    {
+        s.notice = None;
     }
 }
 
@@ -1046,4 +1071,40 @@ pub(crate) fn settings_downloading_scene(s: &mut State) {
         downloaded: 8_800_000,
         total: 14_200_000,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_wait_notice_protects_restart_notice_only_and_clears_matching_wait() {
+        let mut s = init();
+        s.listening = true;
+
+        set_connection_wait_notice(&mut s, "Waiting for service".into(), None);
+        assert!(!s.listening);
+        assert_eq!(s.notice, Some(Notice::info("Waiting for service")));
+
+        // Clearing with a non-matching message leaves the notice alone.
+        clear_connection_wait_notice(&mut s, "Other message");
+        assert_eq!(s.notice, Some(Notice::info("Waiting for service")));
+
+        // Clearing with the matching message removes it.
+        clear_connection_wait_notice(&mut s, "Waiting for service");
+        assert_eq!(s.notice, None);
+
+        // The protected restart notice is preserved across wait updates and connects.
+        let restart_msg = "Updated, but couldn't restart the background service.";
+        s.notice = Some(Notice::error(restart_msg));
+        set_connection_wait_notice(&mut s, "Waiting for service".into(), Some(restart_msg));
+        assert_eq!(s.notice, Some(Notice::error(restart_msg)));
+        clear_connection_wait_notice(&mut s, "Waiting for service");
+        assert_eq!(s.notice, Some(Notice::error(restart_msg)));
+
+        // An unrelated older error (such as a past transfer failure) does not hide a wait notice.
+        s.notice = Some(Notice::error("Transfer failed: timeout"));
+        set_connection_wait_notice(&mut s, "Waiting for service".into(), Some(restart_msg));
+        assert_eq!(s.notice, Some(Notice::info("Waiting for service")));
+    }
 }

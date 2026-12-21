@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path as AxumPath, State};
@@ -47,6 +49,12 @@ pub struct ServerState {
     pub outgoing_remaining: Arc<RwLock<HashMap<Uuid, HashSet<String>>>>,
     /// Outgoing offers already marked completed, so the completed event fires at most once.
     pub completed_outgoing: Arc<RwLock<HashSet<Uuid>>>,
+    /// Live incoming file pull tasks currently running.
+    pub active_incoming_pulls: Arc<AtomicUsize>,
+    /// Live outgoing HTTP file transfer streams currently open.
+    pub active_outgoing_streams: Arc<AtomicUsize>,
+    /// Unix epoch timestamp (ms) of the most recent outgoing transfer activity.
+    pub last_outgoing_activity_ms: Arc<AtomicU64>,
     pub pending_incoming: Arc<RwLock<HashMap<Uuid, OfferRequest>>>,
     pub pending_outgoing: Arc<RwLock<Vec<OfferRequest>>>,
     /// Peers this node knows about, served over `GET /v1/peers` for peer gossip.
@@ -57,7 +65,38 @@ pub struct ServerState {
     pub events: broadcast::Sender<DropEvent>,
 }
 
+pub(crate) struct ActiveCounterGuard(Arc<AtomicUsize>);
+
+impl ActiveCounterGuard {
+    pub(crate) fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for ActiveCounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 impl ServerState {
+    pub(crate) fn enter_outgoing_transfer(&self) -> ActiveCounterGuard {
+        ActiveCounterGuard::enter(&self.active_outgoing_streams)
+    }
+
+    pub fn touch_outgoing_activity(&self) {
+        self.last_outgoing_activity_ms
+            .store(unix_now_ms(), Ordering::Release);
+    }
+
     pub async fn mark_outgoing_completed(&self, offer_id: Uuid) {
         let newly_inserted = self.completed_outgoing.write().await.insert(offer_id);
         self.outgoing_remaining.write().await.remove(&offer_id);
@@ -69,6 +108,7 @@ impl ServerState {
     }
 
     async fn mark_outgoing_file_served(&self, offer_id: Uuid, file_id: &str) {
+        self.touch_outgoing_activity();
         let became_empty = {
             let mut remaining = self.outgoing_remaining.write().await;
             match remaining.get_mut(&offer_id) {
@@ -89,10 +129,12 @@ impl ServerState {
     }
 
     pub fn spawn_pull(&self, offer: OfferRequest) {
+        let pull_guard = ActiveCounterGuard::enter(&self.active_incoming_pulls);
         let client = self.http_client.clone();
         let download_dir = self.download_dir.clone();
         let events = self.events.clone();
         tokio::spawn(async move {
+            let _guard = pull_guard;
             match pull_offer_files(&client, &offer, &download_dir, &events).await {
                 Ok(saved_paths) => {
                     let _ = events.send(DropEvent::TransferCompleted {
@@ -272,6 +314,7 @@ async fn handle_transfer(
     let Some(entry) = entry else {
         return (StatusCode::NOT_FOUND, "transfer not found").into_response();
     };
+    state.touch_outgoing_activity();
 
     let mut file = match File::open(&entry.path).await {
         Ok(f) => f,
@@ -325,21 +368,30 @@ async fn handle_transfer(
         state.mark_outgoing_file_served(offer_id, &file_id).await;
     }
 
+    let stream_guard = ActiveCounterGuard::enter(&state.active_outgoing_streams);
     let stream_state = state.clone();
     let stream_file_id = file_id;
     let stream_file_name = entry.file_name;
     let tracked = futures_util::stream::unfold(
-        (ReaderStream::new(file.take(len)), start, 0u64, total == 0),
-        move |(mut reader, mut served, mut last_emitted, finished)| {
+        (
+            ReaderStream::new(file.take(len)),
+            start,
+            0u64,
+            total == 0,
+            stream_guard,
+        ),
+        move |(mut reader, mut served, mut last_emitted, finished, stream_guard)| {
             let state = stream_state.clone();
             let file_id = stream_file_id.clone();
             let file_name = stream_file_name.clone();
             async move {
                 if finished {
+                    drop(stream_guard);
                     return None;
                 }
                 match reader.next().await {
                     Some(Ok(chunk)) => {
+                        state.touch_outgoing_activity();
                         served += chunk.len() as u64;
                         if served >= total || served.saturating_sub(last_emitted) >= 64 * 1024 {
                             last_emitted = served;
@@ -356,10 +408,18 @@ async fn handle_transfer(
                         if done {
                             state.mark_outgoing_file_served(offer_id, &file_id).await;
                         }
-                        Some((Ok(chunk), (reader, served, last_emitted, done)))
+                        Some((
+                            Ok(chunk),
+                            (reader, served, last_emitted, done, stream_guard),
+                        ))
                     }
-                    Some(Err(err)) => Some((Err(err), (reader, served, last_emitted, true))),
-                    None => None,
+                    Some(Err(err)) => {
+                        Some((Err(err), (reader, served, last_emitted, true, stream_guard)))
+                    }
+                    None => {
+                        drop(stream_guard);
+                        None
+                    }
                 }
             }
         },

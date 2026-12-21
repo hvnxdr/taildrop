@@ -11,19 +11,25 @@ pub(crate) async fn check_latest_release(current_version: &str) -> Result<Option
     taildrop_core::updater::check_latest_release(current_version).await
 }
 
-pub(crate) async fn download_and_install<F>(
+pub(crate) async fn download_update<F>(
     current_version: &str,
     update: &AvailableUpdate,
     on_progress: F,
-) -> Result<String>
+) -> Result<std::path::PathBuf>
 where
     F: FnMut(u64, u64) + Send,
 {
-    taildrop_core::updater::download_and_install(
-        current_version,
-        update,
+    taildrop_core::updater::download_update(current_version, update, on_progress).await
+}
+
+pub(crate) async fn install_downloaded_update(
+    archive_path: std::path::PathBuf,
+    version: &str,
+) -> Result<String> {
+    taildrop_core::updater::install_downloaded_update(
+        archive_path,
         InstallMode::AppAndRelaunch,
-        on_progress,
+        version,
     )
     .await
 }

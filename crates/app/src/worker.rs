@@ -158,19 +158,104 @@ async fn sync_ui_state(backend: &Backend, app: &UiSlot) {
 async fn run(app: UiSlot, mut cmd_rx: UnboundedReceiver<Command>) {
     spawn_update_check(&app, false);
     let socket = backend::control_socket_path();
+    // Before connecting, so we don't attach to an outgoing daemon.
+    #[cfg(daemon_backend)]
+    let (mut quiet_wait, mut protected_notice) =
+        match backend::restart_service_after_update(&socket).await {
+            backend::RestartOutcome::Skipped => (Duration::ZERO, None),
+            backend::RestartOutcome::Restarted => (backend::SERVICE_START_GRACE, None),
+            backend::RestartOutcome::DeferredBusy { relaunched } => {
+                let message = if relaunched {
+                    "Updated, but the background service wasn't restarted while transfers or \
+                     pending drops are active. Run `taildrop service restart` once they finish."
+                } else {
+                    "The background service is running an older version, but wasn't restarted \
+                     while transfers or pending drops are active. Run `taildrop service restart` \
+                     once they finish."
+                };
+                tracing::info!("{message}");
+                app.update(move |s, tx| {
+                    tx.instant();
+                    s.notice = Some(Notice::info(message));
+                });
+                (Duration::ZERO, Some(message.to_string()))
+            }
+            backend::RestartOutcome::DeferredUnverified { relaunched } => {
+                let message = if relaunched {
+                    "Updated, but couldn't check whether the background service is idle. \
+                     Run `taildrop service restart` when no transfers are active."
+                } else {
+                    "The background service is running an older version, but couldn't be checked \
+                     for active transfers. Run `taildrop service restart` when idle."
+                };
+                tracing::warn!("{message}");
+                app.update(move |s, tx| {
+                    tx.instant();
+                    s.notice = Some(Notice::error(message));
+                });
+                (Duration::ZERO, Some(message.to_string()))
+            }
+            backend::RestartOutcome::TimedOut { relaunched } => {
+                let message = if relaunched {
+                    "Updated, but restarting the background service timed out. \
+                     Check `taildrop service status`."
+                } else {
+                    "Restarting the outdated background service timed out. \
+                     Check `taildrop service status`."
+                };
+                tracing::warn!("{message}");
+                app.update(move |s, tx| {
+                    tx.instant();
+                    s.notice = Some(Notice::error(message));
+                });
+                (Duration::ZERO, Some(message.to_string()))
+            }
+            backend::RestartOutcome::Failed { relaunched, detail } => {
+                tracing::warn!("couldn't restart the Taildrop service: {detail}");
+                let message = if relaunched {
+                    "Updated, but couldn't restart the background service. \
+                     Check `taildrop service status` or run `taildrop service restart`."
+                } else {
+                    "The background service is running an older version and couldn't be restarted. \
+                     Run `taildrop service restart`."
+                };
+                app.update(move |s, tx| {
+                    tx.instant();
+                    s.notice = Some(Notice::error(message));
+                });
+                (Duration::ZERO, Some(message.to_string()))
+            }
+        };
+    #[cfg(not(daemon_backend))]
+    let (mut quiet_wait, mut protected_notice): (Duration, Option<String>) = (Duration::ZERO, None);
+
+    #[cfg(daemon_backend)]
     let mut grace = Duration::ZERO;
+    #[cfg(not(daemon_backend))]
+    let grace = Duration::ZERO;
     loop {
-        let backend = match backend::connect(&socket, grace, |message| {
+        let mut wait_notice: Option<String> = None;
+        let protected = protected_notice.clone();
+        let backend = match backend::connect(&socket, grace, quiet_wait, |message| {
             tracing::info!("{message}");
+            wait_notice = Some(message.clone());
+            let protected = protected.clone();
             app.update(move |s, tx| {
                 tx.instant();
-                s.listening = false;
-                s.notice = Some(Notice::info(message));
+                state::set_connection_wait_notice(s, message, protected.as_deref());
             });
         })
         .await
         {
-            Ok(backend) => backend,
+            Ok(backend) => {
+                if let Some(expected) = wait_notice {
+                    app.update(move |s, tx| {
+                        tx.instant();
+                        state::clear_connection_wait_notice(s, &expected);
+                    });
+                }
+                backend
+            }
             Err(err) => {
                 let message = format!("Couldn't start the Taildrop service: {err:#}");
                 tracing::error!("{message}");
@@ -178,6 +263,8 @@ async fn run(app: UiSlot, mut cmd_rx: UnboundedReceiver<Command>) {
                 return;
             }
         };
+        quiet_wait = Duration::ZERO;
+        protected_notice = None;
 
         match serve(&backend, &app, &mut cmd_rx).await {
             Served::Shutdown => return,
@@ -574,12 +661,22 @@ fn handle_command(
             spawn_update_check(app, manual);
         }
         Command::InstallUpdate(update) => {
+            let backend = backend.clone();
             let app = app.clone();
             let current_version = state::current_app_version();
             tokio::spawn(async move {
+                if let Some(block) = check_update_active_work(&backend).await {
+                    app.update(move |s, tx| {
+                        tx.instant();
+                        s.update_download = None;
+                        s.notice = Some(Notice::error(block));
+                    });
+                    return;
+                }
+
                 let progress_app = app.clone();
                 let version = update.version.clone();
-                let result = crate::updater::download_and_install(
+                let archive_path = match crate::updater::download_update(
                     &current_version,
                     &update,
                     move |downloaded, total| {
@@ -594,9 +691,35 @@ fn handle_command(
                         });
                     },
                 )
-                .await;
+                .await
+                {
+                    Ok(path) => path,
+                    Err(err) => {
+                        let message = format!("Update failed: {err}");
+                        tracing::warn!("{message}");
+                        app.update(move |s, tx| {
+                            tx.instant();
+                            s.update_download = None;
+                            s.notice = Some(Notice::error(message));
+                        });
+                        return;
+                    }
+                };
 
-                match result {
+                // Re-check right before installing/relaunching so transfers or pending drops
+                // that arrived during the download are not aborted.
+                if let Some(block) = check_update_active_work(&backend).await {
+                    let _ = tokio::fs::remove_file(&archive_path).await;
+                    app.update(move |s, tx| {
+                        tx.instant();
+                        s.update_download = None;
+                        s.notice = Some(Notice::error(block));
+                    });
+                    return;
+                }
+
+                match crate::updater::install_downloaded_update(archive_path, &update.version).await
+                {
                     Ok(msg) => {
                         app.update(move |s, tx| {
                             tx.instant();
@@ -615,6 +738,25 @@ fn handle_command(
                     }
                 }
             });
+        }
+    }
+}
+
+async fn check_update_active_work(backend: &Backend) -> Option<String> {
+    match backend.active_work().await {
+        Ok(backend::ActiveWork::None) => None,
+        Ok(backend::ActiveWork::Transferring) => {
+            Some("Wait for active transfers to finish before installing the update.".to_string())
+        }
+        Ok(backend::ActiveWork::PendingIncoming) => {
+            Some("Accept or decline pending drops before installing the update.".to_string())
+        }
+        Err(err) => {
+            tracing::warn!("couldn't check active transfers before updating: {err:#}");
+            Some(
+                "Couldn't check whether transfers are active. Try installing the update again."
+                    .to_string(),
+            )
         }
     }
 }

@@ -909,6 +909,12 @@ fn desktop_settings_panel(s: &State, p: Paint) -> El {
             }
             true
         })
+        .children(
+            s.notice
+                .as_ref()
+                .filter(|_| !s.add_peer_open)
+                .map(|notice| notice_banner(notice, p, M.page_edge(), M.page_edge())),
+        )
         .child(settings_body(s, p, M.page_edge(), M.page_edge(), 20.0));
 
     raised_panel("desktop-settings-panel", header, body, p)
@@ -1835,6 +1841,12 @@ fn mobile_settings_view(s: &State, p: Paint, top: f32, left: f32, right: f32, bo
                         ))
                         .child(text("Settings").font(p.title()).color(c.text_base)),
                 ),
+        )
+        .children(
+            s.notice
+                .as_ref()
+                .filter(|_| !s.add_peer_open)
+                .map(|notice| notice_banner(notice, p, 14.0 + left, 14.0 + right)),
         )
         .child(settings_body(
             s,
