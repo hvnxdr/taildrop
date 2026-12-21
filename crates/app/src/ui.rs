@@ -862,19 +862,25 @@ fn desktop_feed_card_row(s: &State, record: &DropRecord, p: Paint) -> El {
 }
 
 /// Text width, in Latin characters, that three lines of the narrowest row still hold.
-const COLLAPSED_UNITS: usize = 80;
+const COLLAPSED_UNITS: usize = 50;
 const COLLAPSED_LINES: usize = 3;
 /// Keeps an expanded huge text cheap to lay out; Copy still takes all of it.
 const SHOWN_CHARS: usize = 4000;
 
 fn is_long_text(text: &str) -> bool {
-    text.lines().count() > COLLAPSED_LINES
-        || text
-            .chars()
-            .map(|ch| if ch.is_ascii() { 1 } else { 2 })
-            .take(COLLAPSED_UNITS + 1)
-            .sum::<usize>()
-            > COLLAPSED_UNITS
+    let (mut lines, mut units) = (1, 0);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' | '\r' | '\u{2028}' | '\u{2029}' => lines += 1,
+            _ => units += if ch.is_ascii() { 1 } else { 2 },
+        }
+        if lines > COLLAPSED_LINES || units > COLLAPSED_UNITS {
+            return true;
+        }
+    }
+    false
 }
 
 /// The text column of a feed row: title, the real destination of a web link, and metadata.
@@ -896,15 +902,17 @@ fn row_text(
     match received {
         Some(Received::Text(body)) => {
             let offer_id = record.offer_id;
-            let long = is_long_text(body);
             let expanded = s.expanded_texts.contains(&offer_id);
             let mut shown: String = body.chars().take(SHOWN_CHARS).collect();
-            if shown.len() < body.len() {
+            let cut = shown.len() < body.len();
+            shown.truncate(shown.trim_end().len());
+            let long = cut || is_long_text(&shown);
+            if cut {
                 shown.push('…');
             }
             let body = title(shown)
                 .key(format!("record-{offer_id}/body"))
-                .wrap()
+                .wrap_anywhere()
                 .w_full();
             column
                 .child(if long && expanded {
@@ -937,7 +945,7 @@ fn row_text(
                 text(format!("Opens {}", link.host))
                     .font(p.description())
                     .color(c.text_base)
-                    .wrap()
+                    .wrap_anywhere()
                     .w_full(),
             )
             .child(meta),
@@ -2442,5 +2450,64 @@ mod tests {
             rt.click(&key(0x21, "expand"));
             assert!(rt.state.expanded_texts.contains(&Uuid::from_u128(0x21)));
         }
+    }
+
+    #[test]
+    fn long_hosts_and_words_wrap_inside_the_row() {
+        for width in [760.0, 390.0, 320.0] {
+            let mut rt = runtime(width);
+            rt.state.records[0].payload = OfferPayload::Text {
+                text: "W".repeat(300),
+            };
+            rt.frame(16.0);
+            rt.click(&key(0x21, "expand"));
+            rt.frame(32.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "{width}: {:?}",
+                rt.overflow_warnings()
+            );
+        }
+    }
+
+    #[test]
+    fn every_link_that_offers_open_can_be_opened() {
+        for (url, opened) in [
+            (
+                "https://example.com?filter[]=a",
+                "https://example.com/?filter%5B%5D=a",
+            ),
+            (
+                "https://example.com/a|b?q={x}",
+                "https://example.com/a%7Cb?q=%7Bx%7D",
+            ),
+            (
+                "https://example.com/100%#a[b]",
+                "https://example.com/100%25#a%5Bb%5D",
+            ),
+            (
+                "https://example.com/%20?a=\\^`",
+                "https://example.com/%20?a=%5C%5E%60",
+            ),
+            ("http://u%:p@[::1]:8080/", "http://u%25:p@[::1]:8080/"),
+        ] {
+            let mut rt = runtime(390.0);
+            rt.state.records[1].payload = OfferPayload::Link {
+                url: url.into(),
+                title: None,
+            };
+            rt.frame(16.0);
+            rt.click(&key(0x22, "open-link"));
+            assert_eq!(rt.take_url_requests(), [opened]);
+            assert_eq!(rt.state.notice, None, "{url}");
+        }
+    }
+
+    #[test]
+    fn texts_over_three_lines_are_long() {
+        for text in ["a\rb\rc\rd", "a\u{2028}b\u{2029}c\nd", &"W".repeat(51)] {
+            assert!(is_long_text(text), "{text:?}");
+        }
+        assert!(!is_long_text("a\r\nb\r\nc"));
     }
 }

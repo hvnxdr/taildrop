@@ -131,16 +131,45 @@ pub(crate) fn web_link(url: &str) -> Option<WebLink> {
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
-    // Longer than DNS allows: not a real host, and too long to show in full.
-    let host = url.host_str().filter(|host| host.len() <= 253)?;
+    // Longer than DNS allows: not a real host, and too long to show in full. Rune refuses hosts
+    // with empty labels.
+    let host = url
+        .host_str()
+        .filter(|host| host.len() <= 253 && !host.starts_with('.') && !host.contains(".."))?;
     let host = match url.port() {
         Some(port) => format!("{host}:{port}"),
         None => host.to_string(),
     };
-    Some(WebLink {
-        url: url.into(),
-        host,
-    })
+    let url = encode_for_opening(url.as_str());
+    (url.len() <= 8192 && !url.contains("%00")).then_some(WebLink { url, host })
+}
+
+/// Percent-encode what the URL standard lets through in a path, query or fragment but
+/// [`Tx::open_url_then`] refuses, such as `?filter[]=a` or a bare `%`.
+fn encode_for_opening(url: &str) -> String {
+    let authority = url.find("://").map_or(0, |i| i + 3);
+    let tail = url[authority..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| authority + i);
+    let mut out = String::with_capacity(url.len());
+    for (i, ch) in url.char_indices() {
+        let escaped = |at: usize| {
+            url.as_bytes()
+                .get(at)
+                .is_some_and(|byte| byte.is_ascii_hexdigit())
+        };
+        let encode = match ch {
+            '%' => !(escaped(i + 1) && escaped(i + 2)),
+            '[' | ']' | '{' | '}' | '|' | '\\' | '^' | '`' => i >= tail,
+            _ => false,
+        };
+        if encode {
+            out.push_str(&format!("%{:02X}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Android 13 and later confirm clipboard writes themselves.
@@ -152,6 +181,19 @@ fn system_confirms_copy() -> bool {
             .is_some_and(|sdk| sdk >= 33)
 }
 
+const COPY_FAILED: &str = "Couldn't copy the ";
+const OPEN_FAILED: &str = "Couldn't open the link: ";
+
+/// Drop a failure notice once a retry worked; notices don't time out.
+fn clear_failure(s: &mut State, prefix: &str) {
+    if s.notice
+        .as_ref()
+        .is_some_and(|n| n.kind == NoticeKind::Error && n.text.starts_with(prefix))
+    {
+        s.notice = None;
+    }
+}
+
 pub(crate) fn copy_received(s: &mut State, tx: &mut Tx, offer_id: Uuid) {
     let record = s.records.iter().find(|record| record.offer_id == offer_id);
     let (content, what) = match record.and_then(received) {
@@ -160,9 +202,9 @@ pub(crate) fn copy_received(s: &mut State, tx: &mut Tx, offer_id: Uuid) {
         None => return,
     };
     tx.copy_then(content, move |s: &mut State, result, _tx| match result {
-        Ok(()) if system_confirms_copy() => {}
+        Ok(()) if system_confirms_copy() => clear_failure(s, COPY_FAILED),
         Ok(()) => s.notice = Some(Notice::success(format!("Copied {what}"))),
-        Err(err) => s.notice = Some(Notice::error(format!("Couldn't copy the {what}: {err}"))),
+        Err(err) => s.notice = Some(Notice::error(format!("{COPY_FAILED}{what}: {err}"))),
     });
 }
 
@@ -175,12 +217,11 @@ pub(crate) fn open_link(s: &mut State, tx: &mut Tx, offer_id: Uuid) {
         return;
     };
     let failed = |s: &mut State, err: rune::OpenUrlError| {
-        s.notice = Some(Notice::error(format!("Couldn't open the link: {err}")));
+        s.notice = Some(Notice::error(format!("{OPEN_FAILED}{err}")));
     };
-    let opened = tx.open_url_then(&link.url, move |s: &mut State, result, _tx| {
-        if let Err(err) = result {
-            failed(s, err);
-        }
+    let opened = tx.open_url_then(&link.url, move |s: &mut State, result, _tx| match result {
+        Ok(()) => clear_failure(s, OPEN_FAILED),
+        Err(err) => failed(s, err),
     });
     if let Err(err) = opened {
         failed(s, err);
@@ -1167,7 +1208,7 @@ pub(crate) fn received_scene(s: &mut State) {
         record(
             0x23,
             link(
-                "https://accounts.example.com.session-verify.security-check.example.net/a?b=1",
+                "https://accounts.example.com.signin.session.verify.account.update.evil.example/a?b=1",
                 Some("Your account statement"),
             ),
             120,
@@ -1322,10 +1363,17 @@ mod tests {
             "intent://example.com",
             "example.com",
             "https://",
+            "https://a..example.com",
+            "https://.example.com",
+            "https://example.com/%00",
             "",
         ] {
             assert_eq!(web_link(url), None, "{url}");
         }
         assert_eq!(web_link(&format!("https://{}.com", "a".repeat(300))), None);
+        assert_eq!(
+            web_link(&format!("https://a.com/{}", "a".repeat(8192))),
+            None
+        );
     }
 }
