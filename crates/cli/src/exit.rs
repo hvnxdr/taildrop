@@ -80,7 +80,6 @@ impl CliError {
         Self::new(ExitCodeKind::Timeout, msg)
     }
 
-    #[allow(dead_code)]
     pub fn unavailable(msg: impl Into<String>) -> Self {
         Self::new(ExitCodeKind::Unavailable, msg)
     }

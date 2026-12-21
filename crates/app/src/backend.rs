@@ -23,9 +23,11 @@ use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use taildrop_core::{
+    AppConfig, DropEvent, DropRecord, NodeConfig, OfferResponse, PeerStatus, TaildropNode,
+};
 #[cfg(daemon_backend)]
 use taildrop_core::{DropDirection, DropStatus, OfferPayload};
-use taildrop_core::{DropEvent, DropRecord, NodeConfig, OfferResponse, PeerStatus, TaildropNode};
 use tokio::sync::broadcast::{self, error::RecvError};
 
 #[cfg(daemon_backend)]
@@ -129,7 +131,8 @@ pub(crate) async fn connect(
     #[cfg(not(daemon_backend))]
     let _ = (grace, quiet_wait, on_wait);
 
-    match TaildropNode::start(NodeConfig::default()).await {
+    let config = local_node_config(taildrop_core::identity::default_config_dir())?;
+    match TaildropNode::start(config).await {
         Ok(node) => Ok(Backend::Local(Arc::new(node))),
         Err(err) if is_addr_in_use(&err) => {
             // A daemon may have bound the port but not opened its socket yet.
@@ -147,6 +150,19 @@ pub(crate) async fn connect(
         }
         Err(err) => Err(err),
     }
+}
+
+/// Settings for the in-process node, taken from the same `config.toml` the daemon uses. An
+/// unreadable config is an error, so a node never starts with looser settings than chosen.
+fn local_node_config(config_dir: PathBuf) -> Result<NodeConfig> {
+    let config = AppConfig::load(&config_dir)?;
+    Ok(NodeConfig {
+        port: config.effective_port(),
+        download_dir: config.effective_download_dir(),
+        auto_accept_from_config: true,
+        config_dir,
+        ..NodeConfig::default()
+    })
 }
 
 /// Live work on the node/daemon that would be interrupted by an immediate restart.
@@ -1108,11 +1124,30 @@ mod tests {
             download_dir: dir.join("downloads"),
             device_name: Some(name.into()),
             auto_accept_default: true,
+            auto_accept_from_config: false,
             ephemeral_identity: true,
             tailscale_discovery: false,
         })
         .await
         .unwrap()
+    }
+
+    #[test]
+    fn local_node_uses_the_saved_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.set("port", "8443").unwrap();
+        config.set("download_dir", "/srv/drops").unwrap();
+        config.save(tmp.path()).unwrap();
+
+        let node = local_node_config(tmp.path().to_path_buf()).unwrap();
+        assert_eq!(node.port, 8443);
+        assert_eq!(node.download_dir, PathBuf::from("/srv/drops"));
+        assert_eq!(node.config_dir, tmp.path());
+        assert!(node.auto_accept_from_config);
+
+        std::fs::write(tmp.path().join("config.toml"), "port = [").unwrap();
+        assert!(local_node_config(tmp.path().to_path_buf()).is_err());
     }
 
     #[tokio::test]
@@ -1942,6 +1977,7 @@ mod tests {
             download_dir: tmp.path().join("d/downloads"),
             device_name: Some("daemon".into()),
             auto_accept_default: false,
+            auto_accept_from_config: false,
             ephemeral_identity: true,
             tailscale_discovery: false,
         })
@@ -1954,6 +1990,7 @@ mod tests {
             download_dir: tmp.path().join("p/downloads"),
             device_name: Some("peer".into()),
             auto_accept_default: false,
+            auto_accept_from_config: false,
             ephemeral_identity: true,
             tailscale_discovery: false,
         })

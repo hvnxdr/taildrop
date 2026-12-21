@@ -6,8 +6,9 @@ use std::time::Duration;
 use anyhow::anyhow;
 use indicatif::{ProgressBar, ProgressDrawTarget};
 use serde::Serialize;
+use taildrop_core::control::ControlClient;
 use taildrop_core::protocol::format_bytes;
-use taildrop_core::{DropEvent, NodeConfig, OfferStatus, TaildropNode};
+use taildrop_core::{DropEvent, NodeConfig, OfferResponse, OfferStatus, TaildropNode};
 use tokio::io::AsyncReadExt;
 use tokio::sync::broadcast;
 
@@ -224,6 +225,31 @@ pub async fn run(ctx: &AppContext, mut args: SendArgs) -> CliResult<()> {
         return Ok(());
     }
 
+    if args.no_wait
+        && let PayloadMode::Files { items, .. } = &mode
+    {
+        // The receiver pulls files after this command exits, so the daemon has to serve them.
+        if _stdin_temp_guard.is_some() {
+            return Err(CliError::usage(
+                "--no-wait cannot send a file from stdin: it is deleted when this command exits",
+            )
+            .with_hint("send the file by path, or drop --no-wait"));
+        }
+        let resp = send_files_via_daemon(ctx, peer_addr, &peer_name, items).await?;
+        ensure_not_rejected(&resp, &peer_name, peer_addr)?;
+        let output = SendOutput {
+            offer_id: Some(resp.offer_id.to_string()),
+            target: peer_name.clone(),
+            addr: peer_addr.to_string(),
+            kind: mode.kind().to_string(),
+            status: offer_status_str(resp.status).to_string(),
+            completed: false,
+            bytes: mode.bytes(),
+            dry_run: false,
+        };
+        return print_send_output(ctx, &output, &mode);
+    }
+
     let bind_ip = if peer_addr.ip().is_loopback() {
         if peer_addr.is_ipv4() {
             IpAddr::V4(Ipv4Addr::LOCALHOST)
@@ -241,6 +267,7 @@ pub async fn run(ctx: &AppContext, mut args: SendArgs) -> CliResult<()> {
         port: 0,
         config_dir: ctx.config_dir.clone(),
         download_dir: ctx.config.effective_download_dir(),
+        auto_accept_from_config: true,
         ..NodeConfig::default()
     })
     .await
@@ -271,23 +298,12 @@ pub async fn run(ctx: &AppContext, mut args: SendArgs) -> CliResult<()> {
         .with_hint("ensure `taildrop daemon` or the Taildrop app is running on the peer")
     })?;
 
-    if resp.status == OfferStatus::Rejected {
-        let reason = resp
-            .message
-            .as_deref()
-            .filter(|m| !m.trim().is_empty())
-            .map(|m| format!(": {m}"))
-            .unwrap_or_default();
-        return Err(CliError::rejected(format!(
-            "{} ({peer_addr}) rejected offer {}{reason}",
-            peer_name, resp.offer_id
-        )));
-    }
+    ensure_not_rejected(&resp, &peer_name, peer_addr)?;
 
     let files_mode = matches!(mode, PayloadMode::Files { .. });
     let mut completed = !files_mode && resp.status == OfferStatus::Accepted;
 
-    if files_mode && !args.no_wait {
+    if files_mode {
         let total_bytes = mode.bytes();
         let bar = if ctx.output.is_tty_stderr() && !ctx.output.quiet() {
             let bar = ProgressBar::new(total_bytes);
@@ -393,6 +409,61 @@ pub async fn run(ctx: &AppContext, mut args: SendArgs) -> CliResult<()> {
     };
     print_send_output(ctx, &output, &mode)?;
     Ok(())
+}
+
+async fn send_files_via_daemon(
+    ctx: &AppContext,
+    peer_addr: SocketAddr,
+    peer_name: &str,
+    items: &[(PathBuf, String)],
+) -> CliResult<OfferResponse> {
+    let hint = "start one with `taildrop daemon` or `taildrop service install`, or drop --no-wait";
+    if ctx.standalone {
+        return Err(CliError::usage(
+            "--no-wait needs the daemon to serve files after this command exits",
+        )
+        .with_hint("drop --standalone or --no-wait"));
+    }
+    let mut client = ControlClient::connect(&ctx.control_socket_path())
+        .await
+        .map_err(|_| {
+            CliError::unavailable("--no-wait needs a running Taildrop daemon to serve the files")
+                .with_hint(hint)
+        })?;
+    // The daemon has its own working directory.
+    let paths = items
+        .iter()
+        .map(|(path, _)| std::path::absolute(path))
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|err| CliError::general(anyhow!("failed to resolve file path: {err}")))?;
+    client
+        .send_files(peer_addr, peer_name.to_string(), paths)
+        .await
+        .map_err(|err| {
+            CliError::unreachable(format!(
+                "the daemon could not send to {peer_name} ({peer_addr}): {err:#}"
+            ))
+        })
+}
+
+fn ensure_not_rejected(
+    resp: &OfferResponse,
+    peer_name: &str,
+    peer_addr: SocketAddr,
+) -> CliResult<()> {
+    if resp.status != OfferStatus::Rejected {
+        return Ok(());
+    }
+    let reason = resp
+        .message
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+        .map(|m| format!(": {m}"))
+        .unwrap_or_default();
+    Err(CliError::rejected(format!(
+        "{peer_name} ({peer_addr}) rejected offer {}{reason}",
+        resp.offer_id
+    )))
 }
 
 fn is_url(item: &str) -> bool {

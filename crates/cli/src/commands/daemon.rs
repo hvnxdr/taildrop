@@ -70,6 +70,8 @@ pub async fn run(ctx: &AppContext, args: DaemonArgs) -> CliResult<()> {
         config_dir: ctx.config_dir.clone(),
         download_dir,
         auto_accept_default: auto_accept,
+        // A flag pins the setting; otherwise `taildrop config set auto_accept` applies live.
+        auto_accept_from_config: !args.prompt && !args.auto_accept,
         ..NodeConfig::default()
     })
     .await

@@ -277,7 +277,7 @@ pub struct SendArgs {
     /// Target peer port (when not specified in target).
     #[arg(short, long)]
     pub port: Option<u16>,
-    /// Do not wait for the receiver to finish downloading.
+    /// Do not wait for the receiver to finish downloading. Files need a running daemon.
     #[arg(long)]
     pub no_wait: bool,
     /// Seconds to wait for a receiver response.

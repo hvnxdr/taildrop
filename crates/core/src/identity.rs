@@ -157,21 +157,38 @@ pub struct TrustStore {
 impl TrustStore {
     pub fn load_or_create(dir: &Path) -> Result<Self> {
         fs::create_dir_all(dir)?;
-        let path = dir.join("trusted_peers.json");
-        if path.exists() {
-            let raw = fs::read_to_string(&path)?;
-            let mut store: Self = serde_json::from_str(&raw)?;
-            store.path = Some(path);
-            return Ok(store);
-        }
-        Ok(Self {
-            path: Some(path),
+        let mut store = Self {
+            path: Some(dir.join("trusted_peers.json")),
             peers: HashMap::new(),
-        })
+        };
+        store.reload()?;
+        Ok(store)
     }
 
     pub fn in_memory() -> Self {
         Self::default()
+    }
+
+    /// Pick up policies another process saved. On error the current policies stay in effect.
+    pub fn reload(&mut self) -> Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(dir) = path.parent() {
+            // `load_or_create` made the directory, so a missing one doesn't mean "no policies".
+            fs::metadata(dir).with_context(|| format!("failed to read {}", dir.display()))?;
+        }
+        let raw = crate::config::read_if_exists(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        self.peers = match raw {
+            Some(raw) => {
+                serde_json::from_str::<Self>(&raw)
+                    .with_context(|| format!("failed to parse {}", path.display()))?
+                    .peers
+            }
+            None => HashMap::new(),
+        };
+        Ok(())
     }
 
     pub fn policy_for(&self, device_id: &str) -> Option<TrustPolicy> {
@@ -205,7 +222,7 @@ impl TrustStore {
     fn save(&self) -> Result<()> {
         if let Some(path) = &self.path {
             let json = serde_json::to_string_pretty(self)?;
-            fs::write(path, json)?;
+            crate::config::write_atomic(path, &json)?;
         }
         Ok(())
     }

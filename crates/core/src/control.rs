@@ -806,6 +806,7 @@ mod tests {
             download_dir: dir.join("downloads"),
             device_name: Some(name.into()),
             auto_accept_default: auto_accept,
+            auto_accept_from_config: false,
             ephemeral_identity: true,
             tailscale_discovery: false,
         })
