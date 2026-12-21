@@ -21,8 +21,9 @@ use rune_kit::{
 };
 use taildrop_core::protocol::format_bytes;
 use taildrop_core::{DropDirection, DropRecord, DropStatus, OfferPayload, PeerStatus};
+use uuid::Uuid;
 
-use crate::state::{self, Notice, NoticeKind, PendingShare, State};
+use crate::state::{self, Notice, NoticeKind, PendingShare, Received, State};
 
 /// Layout metrics on a 4 pt spatial scale (Hex two-rail geometry).
 #[derive(Clone, Copy)]
@@ -608,7 +609,7 @@ fn desktop_transfer_panel(s: &State, p: Paint) -> El {
         let rows: Vec<El> = s
             .records
             .iter()
-            .map(|record| desktop_feed_card_row(record, p))
+            .map(|record| desktop_feed_card_row(s, record, p))
             .collect();
         hex_section("Recent transfers", hex_card(p, rows), p)
     };
@@ -719,7 +720,7 @@ fn desktop_composer_card(s: &State, p: Paint) -> El {
     )
 }
 
-fn desktop_feed_card_row(record: &DropRecord, p: Paint) -> El {
+fn desktop_feed_card_row(s: &State, record: &DropRecord, p: Paint) -> El {
     let c = &p.k.c;
     let incoming = record.direction == DropDirection::Incoming;
     let dir_word = if incoming { "From" } else { "To" };
@@ -734,6 +735,7 @@ fn desktop_feed_card_row(record: &DropRecord, p: Paint) -> El {
     let saved_files =
         matches!(record.status, DropStatus::Completed) && !record.saved_paths.is_empty();
 
+    let received = state::received(record);
     let right = if pending && incoming {
         let offer_id = record.offer_id;
         row()
@@ -811,6 +813,8 @@ fn desktop_feed_card_row(record: &DropRecord, p: Paint) -> El {
                     }
                 },
             ))
+    } else if let Some(received) = &received {
+        received_actions(record.offer_id, received, 26.0, p)
     } else {
         let status_label = match &record.status {
             DropStatus::PendingApproval => Some("Awaiting approval"),
@@ -852,26 +856,123 @@ fn desktop_feed_card_row(record: &DropRecord, p: Paint) -> El {
                     })
                     .mt(3.0),
                 )
-                .child(
-                    col()
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .gap(2.0)
-                        .child(
-                            text(title)
-                                .font(p.row_title())
-                                .color(c.text_base)
-                                .max_lines(1),
-                        )
-                        .child(
-                            text(meta_line)
-                                .font(p.description())
-                                .color(c.text_muted)
-                                .max_lines(1),
-                        ),
-                ),
+                .child(row_text(s, record, received, title, meta_line, p)),
         )
         .child(right)
+}
+
+/// Text width, in Latin characters, that three lines of the narrowest row still hold.
+const COLLAPSED_UNITS: usize = 80;
+const COLLAPSED_LINES: usize = 3;
+/// Keeps an expanded huge text cheap to lay out; Copy still takes all of it.
+const SHOWN_CHARS: usize = 4000;
+
+fn is_long_text(text: &str) -> bool {
+    text.lines().count() > COLLAPSED_LINES
+        || text
+            .chars()
+            .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+            .take(COLLAPSED_UNITS + 1)
+            .sum::<usize>()
+            > COLLAPSED_UNITS
+}
+
+/// The text column of a feed row: title, the real destination of a web link, and metadata.
+fn row_text(
+    s: &State,
+    record: &DropRecord,
+    received: Option<Received<'_>>,
+    title_text: String,
+    meta_line: String,
+    p: Paint,
+) -> El {
+    let c = &p.k.c;
+    let column = col().min_w(0.0).grow(1.0).gap(2.0);
+    let title = |title: String| text(title).font(p.row_title()).color(c.text_base);
+    let meta = text(meta_line)
+        .font(p.description())
+        .color(c.text_muted)
+        .max_lines(1);
+    match received {
+        Some(Received::Text(body)) => {
+            let offer_id = record.offer_id;
+            let long = is_long_text(body);
+            let expanded = s.expanded_texts.contains(&offer_id);
+            let mut shown: String = body.chars().take(SHOWN_CHARS).collect();
+            if shown.len() < body.len() {
+                shown.push('…');
+            }
+            let body = title(shown)
+                .key(format!("record-{offer_id}/body"))
+                .wrap()
+                .w_full();
+            column
+                .child(if long && expanded {
+                    body
+                } else {
+                    body.max_lines(COLLAPSED_LINES)
+                })
+                .child(meta)
+                .children(long.then(|| {
+                    row().pt(4.0).child(
+                        Button::new(if expanded { "Show less" } else { "Show more" })
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State, _tx: &mut Tx| {
+                                if !s.expanded_texts.remove(&offer_id) {
+                                    s.expanded_texts.insert(offer_id);
+                                }
+                            })
+                            .build(p.k)
+                            .key(format!("record-{offer_id}/expand")),
+                    )
+                }))
+        }
+        Some(Received::Link {
+            web: Some(link), ..
+        }) => column
+            .child(title(title_text).max_lines(1))
+            .child(
+                // Never truncated: the end of a long host is the part that says who owns it.
+                text(format!("Opens {}", link.host))
+                    .font(p.description())
+                    .color(c.text_base)
+                    .wrap()
+                    .w_full(),
+            )
+            .child(meta),
+        _ => column.child(title(title_text).max_lines(1)).child(meta),
+    }
+}
+
+fn received_actions(offer_id: Uuid, received: &Received<'_>, side: f32, p: Paint) -> El {
+    let (copy_label, open) = match received {
+        Received::Text(_) => ("Copy text", false),
+        Received::Link { web, .. } => ("Copy link", web.is_some()),
+    };
+    row()
+        .gap(2.0)
+        .items_center()
+        .children(open.then(|| {
+            ghost_icon_button(
+                format!("record-{offer_id}/open-link"),
+                "Open link",
+                side,
+                false,
+                |color| external_icon(color, 15.0),
+                p,
+                move |s: &mut State, tx: &mut Tx| state::open_link(s, tx, offer_id),
+            )
+        }))
+        .child(ghost_icon_button(
+            format!("record-{offer_id}/copy"),
+            copy_label,
+            side,
+            false,
+            |color| copy_icon(color, 15.0),
+            p,
+            move |s: &mut State, tx: &mut Tx| state::copy_received(s, tx, offer_id),
+        ))
 }
 
 fn desktop_settings_panel(s: &State, p: Paint) -> El {
@@ -1496,7 +1597,9 @@ fn mobile_view(s: &State, cx: &mut Cx<State>, p: Paint) -> El {
     } else {
         s.records
             .iter()
-            .map(|record| mobile_feed_row(record, p, M.page_edge() + left, M.page_edge() + right))
+            .map(|record| {
+                mobile_feed_row(s, record, p, M.page_edge() + left, M.page_edge() + right)
+            })
             .collect()
     };
 
@@ -1634,7 +1737,7 @@ fn mobile_top_bar(s: &State, p: Paint, top: f32, left: f32, right: f32) -> El {
         )
 }
 
-fn mobile_feed_row(record: &DropRecord, p: Paint, pad_left: f32, pad_right: f32) -> El {
+fn mobile_feed_row(s: &State, record: &DropRecord, p: Paint, pad_left: f32, pad_right: f32) -> El {
     let c = &p.k.c;
     let incoming = record.direction == DropDirection::Incoming;
     let dir_word = if incoming { "From" } else { "To" };
@@ -1649,6 +1752,7 @@ fn mobile_feed_row(record: &DropRecord, p: Paint, pad_left: f32, pad_right: f32)
     let saved_files =
         matches!(record.status, DropStatus::Completed) && !record.saved_paths.is_empty();
 
+    let received = state::received(record);
     let right = if pending && incoming {
         let offer_id = record.offer_id;
         row()
@@ -1723,6 +1827,8 @@ fn mobile_feed_row(record: &DropRecord, p: Paint, pad_left: f32, pad_right: f32)
                     },
                 )
             }))
+    } else if let Some(received) = &received {
+        received_actions(record.offer_id, received, 32.0, p)
     } else {
         let status_label = match &record.status {
             DropStatus::PendingApproval => Some("Awaiting approval"),
@@ -1757,24 +1863,7 @@ fn mobile_feed_row(record: &DropRecord, p: Paint, pad_left: f32, pad_right: f32)
                 } else {
                     arrow_up_icon(c.icon_muted, 15.0)
                 })
-                .child(
-                    col()
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .gap(2.0)
-                        .child(
-                            text(title)
-                                .font(p.row_title())
-                                .color(c.text_base)
-                                .max_lines(1),
-                        )
-                        .child(
-                            text(meta_line)
-                                .font(p.description())
-                                .color(c.text_muted)
-                                .max_lines(1),
-                        ),
-                ),
+                .child(row_text(s, record, received, title, meta_line, p)),
         )
         .child(right);
 
@@ -2192,6 +2281,26 @@ fn folder_icon(color: Color, size: f32) -> El {
     icon_canvas(shape, size)
 }
 
+fn copy_icon(color: Color, size: f32) -> El {
+    let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(
+        "M6.75 5.25h5a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5h-5a1.5 1.5 0 0 1-1.5-1.5v-5a1.5 1.5 0 0 1 1.5-1.5ZM2.75 10.5v-6a1.75 1.75 0 0 1 1.75-1.75h6",
+        1.4,
+        LineCap::Round,
+        color,
+    );
+    icon_canvas(shape, size)
+}
+
+fn external_icon(color: Color, size: f32) -> El {
+    let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(
+        "M9.5 2.75h3.75V6.5M13 3 7.5 8.5M11.5 9.5v2.75a1 1 0 0 1-1 1H3.75a1 1 0 0 1-1-1V5.5a1 1 0 0 1 1-1H6.5",
+        1.4,
+        LineCap::Round,
+        color,
+    );
+    icon_canvas(shape, size)
+}
+
 fn close_icon(color: Color, size: f32) -> El {
     let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(
         "M4.25 4.25l7.5 7.5M11.75 4.25l-7.5 7.5",
@@ -2286,4 +2395,52 @@ fn format_clock(timestamp: u64) -> String {
     }
     let local = LocalTime::at(timestamp as i64 * 1000);
     format!("{:02}:{:02}", local.hour, local.minute)
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use super::*;
+
+    fn runtime(width: f32) -> Runtime<State> {
+        let mut s = state::init();
+        state::received_scene(&mut s);
+        let mut rt = Runtime::new(s, view, (width, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    fn key(id: u128, action: &str) -> String {
+        format!("record-{}/{action}", Uuid::from_u128(id))
+    }
+
+    #[test]
+    fn copy_takes_the_whole_content_and_open_takes_the_parsed_link() {
+        for width in [760.0, 390.0] {
+            let mut rt = runtime(width);
+            let OfferPayload::Text { text } = rt.state.records[0].payload.clone() else {
+                panic!("the first record is the long text");
+            };
+            rt.click(&key(0x21, "copy"));
+            assert_eq!(rt.take_copy_request().as_deref(), Some(text.as_str()));
+            assert!(rt.take_url_requests().is_empty());
+
+            rt.click(&key(0x22, "copy"));
+            assert_eq!(
+                rt.take_copy_request().as_deref(),
+                Some("https://bank.example@evil.example/login")
+            );
+            assert!(rt.take_url_requests().is_empty());
+
+            rt.click(&key(0x22, "open-link"));
+            assert_eq!(
+                rt.take_url_requests(),
+                ["https://bank.example@evil.example/login"]
+            );
+
+            rt.click(&key(0x21, "expand"));
+            assert!(rt.state.expanded_texts.contains(&Uuid::from_u128(0x21)));
+        }
+    }
 }
