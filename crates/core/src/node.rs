@@ -555,7 +555,10 @@ impl TaildropNode {
             *self.tailscale_status.write().await = None;
             None
         } else {
-            match discover_status().await {
+            match discover_status()
+                .await
+                .and_then(TailscaleStatus::require_connected)
+            {
                 Ok(status) => {
                     let self_uid = status.self_user_id();
                     *self.server_state.tailscale_user_id.write().await = self_uid;
