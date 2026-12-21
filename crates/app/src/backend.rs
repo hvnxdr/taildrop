@@ -1,6 +1,6 @@
 //! Where the app's Taildrop node lives.
 //!
-//! On desktop Unix, a `taildrop daemon` (usually the installed user service) may already own
+//! On Linux, a `taildrop daemon` (usually the installed user service) may already own
 //! the listener port. The app then drives that daemon over its control socket instead of
 //! starting a second node that would fail to bind. With no daemon, the app runs its own node
 //! in-process, as before. Android always runs its own node.

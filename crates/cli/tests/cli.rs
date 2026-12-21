@@ -4,6 +4,8 @@
 //! (or `--config-dir`) and without the real `tailscale` CLI on `PATH`, so these tests
 //! never touch the user's real config/download directories or require Tailscale.
 
+#![cfg(target_os = "linux")]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -833,13 +835,14 @@ fn service_install_dry_run_json_reports_unit_without_writing_real_unit() {
     assert_eq!(json["installed"].as_bool(), Some(false));
     assert_eq!(json["enabled"].as_bool(), Some(false));
     assert_eq!(json["started"].as_bool(), Some(false));
-    assert!(
-        json["platform"].as_str().is_some_and(|p| p == "systemd"),
-        "unexpected platform: {}",
-        json["platform"]
-    );
+    assert_eq!(json["platform"], "systemd");
+    assert_eq!(json["service"], "taildrop.service");
 
     let content = json["content"].as_str().expect("content string");
+    assert!(
+        content.contains("[Unit]") && content.contains("ExecStart="),
+        "unit content missing systemd sections: {content:?}"
+    );
     assert!(
         content.contains("daemon"),
         "unit content missing daemon: {content:?}"
@@ -849,13 +852,10 @@ fn service_install_dry_run_json_reports_unit_without_writing_real_unit() {
         "unit content missing --port 8443: {content:?}"
     );
 
+    let expected_unit_path = home.path().join(".config/systemd/user/taildrop.service");
     let unit_path = PathBuf::from(json["unit_path"].as_str().expect("unit_path string"));
     assert_eq!(json["path"], json["unit_path"]);
-    assert!(
-        unit_path.starts_with(home.path()),
-        "unit path {unit_path:?} should be under isolated HOME {:?}",
-        home.path()
-    );
+    assert_eq!(unit_path, expected_unit_path);
     assert!(
         !unit_path.exists(),
         "dry-run must not create unit file at {unit_path:?}"
@@ -889,9 +889,9 @@ fn service_status_json_is_clean_json_without_stdout_logs() {
     let json = json_stdout(output);
 
     assert_eq!(json["action"], "service_status");
-    assert!(json["platform"].is_string());
-    assert!(json["service"].is_string());
-    assert!(json["path"].is_string());
+    assert_eq!(json["platform"], "systemd");
+    assert_eq!(json["service"], "taildrop.service");
+    assert_eq!(json["path"], json["unit_path"]);
     assert_eq!(json["installed"].as_bool(), Some(false));
     assert_eq!(json["active"].as_bool(), Some(false));
     assert_eq!(json["state"], "not-installed");
@@ -899,8 +899,12 @@ fn service_status_json_is_clean_json_without_stdout_logs() {
     assert!(json["exec_start"].is_null());
 
     let unit_path = Path::new(json["unit_path"].as_str().expect("unit_path string"));
-    assert!(unit_path.starts_with(home.path()));
+    assert_eq!(
+        unit_path,
+        home.path().join(".config/systemd/user/taildrop.service")
+    );
 }
+
 fn file_mode(path: &Path) -> u32 {
     fs::metadata(path)
         .expect("read file metadata")
@@ -961,11 +965,9 @@ fn doctor_fix_repairs_identity_permissions_and_download_dir() {
     DeviceIdentity::load_or_create(env.config_dir(), Some("doctor-test".to_string()))
         .expect("create identity.json");
     let identity_path = env.config_dir().join("identity.json");
-    {
-        fs::set_permissions(&identity_path, fs::Permissions::from_mode(0o644))
-            .expect("chmod identity.json to 0644");
-        assert_eq!(file_mode(&identity_path), 0o644);
-    }
+    fs::set_permissions(&identity_path, fs::Permissions::from_mode(0o644))
+        .expect("chmod identity.json to 0644");
+    assert_eq!(file_mode(&identity_path), 0o644);
 
     let missing_download = env.download_dir().join("doctor-downloads-not-created");
     assert!(!missing_download.exists());
@@ -999,11 +1001,9 @@ fn doctor_fix_repairs_identity_permissions_and_download_dir() {
     let dry = run_doctor(&["doctor", "--fix", "--dry-run", "--json"]);
     let dry_checks = doctor_checks(&dry);
     let dry_identity = doctor_check(&dry_checks, "config_dir_identity");
-    {
-        assert_eq!(dry_identity["status"], "warn");
-        assert_eq!(dry_identity["fixable"].as_bool(), Some(true));
-        assert_eq!(dry_identity["fixed"].as_bool(), Some(false));
-    }
+    assert_eq!(dry_identity["status"], "warn");
+    assert_eq!(dry_identity["fixable"].as_bool(), Some(true));
+    assert_eq!(dry_identity["fixed"].as_bool(), Some(false));
     let dry_config_file = doctor_check(&dry_checks, "config_file");
     assert_eq!(dry_config_file["status"], "pass");
     let dry_download = doctor_check(&dry_checks, "download_dir");
@@ -1028,15 +1028,13 @@ fn doctor_fix_repairs_identity_permissions_and_download_dir() {
     let fixed_download = doctor_check(&fixed_checks, "download_dir");
 
     assert_eq!(fixed_config_file["status"], "pass");
-    {
-        assert_eq!(fixed_identity["status"], "pass");
-        assert_eq!(fixed_identity["fixed"].as_bool(), Some(true));
-        assert_eq!(
-            file_mode(&identity_path),
-            0o600,
-            "doctor --fix must chmod identity.json to 0600"
-        );
-    }
+    assert_eq!(fixed_identity["status"], "pass");
+    assert_eq!(fixed_identity["fixed"].as_bool(), Some(true));
+    assert_eq!(
+        file_mode(&identity_path),
+        0o600,
+        "doctor --fix must chmod identity.json to 0600"
+    );
 
     assert_eq!(fixed_download["status"], "pass");
     assert_eq!(fixed_download["fixed"].as_bool(), Some(true));
@@ -1422,6 +1420,7 @@ async fn wait_for_tcp_listener(addr: SocketAddr) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_control_socket_status_inbox_and_history_end_to_end() {
     let receiver_env = TestEnv::new();

@@ -5,21 +5,34 @@
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 compile_error!("the Taildrop app supports Linux and Android only");
 
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn run_desktop() {}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod backend;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod open_file;
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod props;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod single_instance;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod state;
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "linux")]
 mod tray;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod ui;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod updater;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod worker;
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use rune::{App, AppSpec};
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use tracing_subscriber::EnvFilter;
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn init_tracing() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -29,14 +42,17 @@ fn init_tracing() {
         .try_init();
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn on_open_files(s: &mut state::State, paths: &[std::path::PathBuf], _tx: &mut rune::Tx) {
     state::send_files(s, paths.to_vec());
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn on_share(s: &mut state::State, content: rune::SharedContent, _tx: &mut rune::Tx) {
     state::receive_share(s, content);
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn app_spec(size: (f32, f32), min_size: Option<(f32, f32)>) -> AppSpec<state::State> {
     rune::text::set_pretty_wrap(true);
     AppSpec::<state::State> {
@@ -60,6 +76,7 @@ fn app_spec(size: (f32, f32), min_size: Option<(f32, f32)>) -> AppSpec<state::St
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn run_desktop() {
     init_tracing();
 
@@ -98,7 +115,7 @@ pub fn run_desktop() {
     }
     let handle = app.handle();
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "linux")]
     let mut _tray = None;
     if !headless {
         worker::start_or_attach(handle.clone());
@@ -117,7 +134,7 @@ pub fn run_desktop() {
                 }
             });
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "linux")]
         {
             _tray = tray::install(handle);
         }

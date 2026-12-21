@@ -1,5 +1,7 @@
 //! `taildrop app`: launch the Taildrop desktop GUI (`taildrop-app`).
 
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -50,10 +52,7 @@ pub fn run(ctx: &AppContext, args: AppArgs) -> CliResult<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
+    command.process_group(0);
 
     let child = command.spawn().map_err(|err| {
         CliError::unavailable(format!("failed to launch `{}`: {err}", binary.display()))
@@ -116,12 +115,10 @@ fn emit_result(
 }
 
 pub(crate) fn locate_app_binary() -> Option<PathBuf> {
-    let file_name = format!("{APP_BINARY}{}", std::env::consts::EXE_SUFFIX);
-
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let candidate = dir.join(&file_name);
+        let candidate = dir.join(APP_BINARY);
         if is_executable(&candidate) {
             return Some(candidate);
         }
@@ -129,7 +126,7 @@ pub(crate) fn locate_app_binary() -> Option<PathBuf> {
 
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(&file_name);
+        let candidate = dir.join(APP_BINARY);
         if is_executable(&candidate) {
             return Some(candidate);
         }
@@ -144,6 +141,5 @@ fn is_executable(path: &Path) -> bool {
     if !metadata.is_file() {
         return false;
     }
-    use std::os::unix::fs::PermissionsExt;
     metadata.permissions().mode() & 0o111 != 0
 }

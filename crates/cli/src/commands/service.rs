@@ -251,9 +251,8 @@ pub(crate) fn reload_unit_config() -> Result<()> {
     )
 }
 
-fn install_platform() -> CliResult<()> {
-    let reload = vec![OsString::from("--user"), OsString::from("daemon-reload")];
-    execute_checked("systemctl", &reload).map_err(|err| {
+fn enable_unit() -> CliResult<()> {
+    reload_unit_config().map_err(|err| {
         CliError::general(err)
             .with_hint("ensure systemd user services are available (systemctl --user)")
     })?;
@@ -281,7 +280,7 @@ fn run_action(action: &str) -> CliResult<()> {
     })
 }
 
-fn stop_disable_unit() -> Result<()> {
+fn stop_disable_unit() {
     let _ = execute_checked(
         "systemctl",
         &[
@@ -298,7 +297,6 @@ fn stop_disable_unit() -> Result<()> {
             OsString::from("taildrop.service"),
         ],
     );
-    Ok(())
 }
 
 fn reload_after_uninstall() {
@@ -339,7 +337,7 @@ pub fn uninstall_if_installed(dry_run: bool) -> Result<bool> {
         return Ok(true);
     }
     let path = unit_file_path().ok_or_else(|| anyhow!("could not determine home directory"))?;
-    stop_disable_unit()?;
+    stop_disable_unit();
     fs::remove_file(&path).with_context(|| format!("failed to remove {}", path.display()))?;
     reload_after_uninstall();
     Ok(true)
@@ -389,7 +387,7 @@ fn install(
     if !ctx.dry_run {
         write_unit_file(&path, &content)
             .map_err(|err| CliError::general(err.context("failed to install service unit")))?;
-        install_platform()?;
+        enable_unit()?;
     }
     // The service is up either way; a tray that can't be set up is reported, not fatal.
     let tray = tray_autostart::install(ctx.dry_run, no_tray).unwrap_or_else(|err| {
@@ -539,7 +537,7 @@ fn status(ctx: &AppContext) -> CliResult<()> {
     } else {
         "not-installed".to_string()
     };
-    let active = matches!(state.as_str(), "active" | "running" | "loaded");
+    let active = state == "active";
     let path_display = path.display().to_string();
     let payload = json!({
         "action": "service_status",

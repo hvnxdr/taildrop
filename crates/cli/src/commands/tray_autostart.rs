@@ -98,7 +98,7 @@ pub fn install(dry_run: bool, disabled: bool) -> Result<TrayOutcome> {
                 "Taildrop is already open; restart it to switch it to the service".to_string(),
             );
         }
-        Some(false) => match launch_now(&app, &path) {
+        Some(false) => match launch_now(&app) {
             Ok(true) => outcome.launched = true,
             Ok(false) => {
                 outcome.note = Some("no graphical session; it starts at next login".to_string())
@@ -113,16 +113,16 @@ pub fn install(dry_run: bool, disabled: bool) -> Result<TrayOutcome> {
 /// After an update: start the tray again if its autostart entry is installed and no app is
 /// running, so updating doesn't leave the service without its icon. Returns whether it started.
 pub fn start_if_enabled() -> Result<bool> {
-    let Some(path) = autostart_path().filter(|path| path.exists()) else {
+    if !autostart_path().is_some_and(|path| path.exists()) {
         return Ok(false);
-    };
+    }
     let Some(app) = locate_app_binary() else {
         return Ok(false);
     };
     if app_running() != Some(false) {
         return Ok(false);
     }
-    launch_now(&app, &path)
+    launch_now(&app)
 }
 
 /// Remove the tray autostart entry. Returns whether one was there.
@@ -155,7 +155,7 @@ fn app_running() -> Option<bool> {
     }
 }
 
-fn launch_now(app: &Path, _entry: &Path) -> Result<bool> {
+fn launch_now(app: &Path) -> Result<bool> {
     let graphical = ["DISPLAY", "WAYLAND_DISPLAY"]
         .iter()
         .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()));

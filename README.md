@@ -120,7 +120,7 @@ The simplest setup is `taildrop service install`. It installs the daemon as a us
 
 The desktop app connects to a running daemon through its control socket. It doesn't start a second receiver. When the service is installed, the app only ever acts as a front end. If the daemon is down, the app waits for it instead of taking port 7331. Without the service, the app runs its own receiver as before.
 
-### Linux (`systemd --user`)
+### Manual `systemd --user` setup
 
 ```sh
 mkdir -p ~/.config/systemd/user

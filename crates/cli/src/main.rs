@@ -3,20 +3,35 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("the Taildrop CLI supports Linux only");
 
+#[cfg(not(target_os = "linux"))]
+fn main() {}
+
+#[cfg(target_os = "linux")]
 mod cli;
+#[cfg(target_os = "linux")]
 mod commands;
+#[cfg(target_os = "linux")]
 mod exit;
+#[cfg(target_os = "linux")]
 mod output;
 
+#[cfg(target_os = "linux")]
 use clap::Parser;
+#[cfg(target_os = "linux")]
 use taildrop_core::AppConfig;
+#[cfg(target_os = "linux")]
 use tracing_subscriber::EnvFilter;
 
+#[cfg(target_os = "linux")]
 use crate::cli::{Cli, Command};
+#[cfg(target_os = "linux")]
 use crate::commands::AppContext;
+#[cfg(target_os = "linux")]
 use crate::exit::{CliError, CliResult};
+#[cfg(target_os = "linux")]
 use crate::output::OutputContext;
 
+#[cfg(target_os = "linux")]
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -86,6 +101,7 @@ async fn main() {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn init_tracing(cli: &Cli, output: &OutputContext) {
     let is_daemon = matches!(&cli.command, Command::Daemon(_));
     let default_level = if is_daemon { "info" } else { "warn" };
