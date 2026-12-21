@@ -861,22 +861,28 @@ fn desktop_feed_card_row(s: &State, record: &DropRecord, p: Paint) -> El {
         .child(right)
 }
 
-/// Text width, in Latin characters, that three lines of the narrowest row still hold.
-const COLLAPSED_UNITS: usize = 50;
+/// Latin characters that fit on one line of the narrowest row, with some margin.
+const LINE_UNITS: usize = 16;
 const COLLAPSED_LINES: usize = 3;
 /// Keeps an expanded huge text cheap to lay out; Copy still takes all of it.
 const SHOWN_CHARS: usize = 4000;
 
+/// Whether `text` may need more than the collapsed lines, counting how each line wraps.
 fn is_long_text(text: &str) -> bool {
     let (mut lines, mut units) = (1, 0);
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
             '\r' if chars.peek() == Some(&'\n') => {}
-            '\n' | '\r' | '\u{2028}' | '\u{2029}' => lines += 1,
-            _ => units += if ch.is_ascii() { 1 } else { 2 },
+            '\n' | '\r' | '\u{2028}' | '\u{2029}' => (lines, units) = (lines + 1, 0),
+            _ => {
+                units += if ch.is_ascii() { 1 } else { 2 };
+                if units > LINE_UNITS {
+                    (lines, units) = (lines + 1, units - LINE_UNITS);
+                }
+            }
         }
-        if lines > COLLAPSED_LINES || units > COLLAPSED_UNITS {
+        if lines > COLLAPSED_LINES {
             return true;
         }
     }
@@ -2508,6 +2514,13 @@ mod tests {
         for text in ["a\rb\rc\rd", "a\u{2028}b\u{2029}c\nd", &"W".repeat(51)] {
             assert!(is_long_text(text), "{text:?}");
         }
+        for text in [
+            "HOMENETWORK-UPSTAIRS-GUEST-5GHZ-WLAN\nABCD\nXYZ",
+            "a long first line that wraps to two lines here\na\nb",
+        ] {
+            assert!(is_long_text(text), "{text:?}");
+        }
         assert!(!is_long_text("a\r\nb\r\nc"));
+        assert!(!is_long_text("a short line of ordinary text"));
     }
 }

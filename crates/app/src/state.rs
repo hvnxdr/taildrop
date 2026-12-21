@@ -132,10 +132,13 @@ pub(crate) fn web_link(url: &str) -> Option<WebLink> {
         return None;
     }
     // Longer than DNS allows: not a real host, and too long to show in full. Rune refuses hosts
-    // with empty labels.
-    let host = url
-        .host_str()
-        .filter(|host| host.len() <= 253 && !host.starts_with('.') && !host.contains(".."))?;
+    // with empty labels or these characters.
+    let host = url.host_str().filter(|host| {
+        host.len() <= 253
+            && !host.starts_with('.')
+            && !host.contains("..")
+            && !host.contains(['"', '`', '{', '}'])
+    })?;
     let host = match url.port() {
         Some(port) => format!("{host}:{port}"),
         None => host.to_string(),
@@ -1370,6 +1373,7 @@ mod tests {
         ] {
             assert_eq!(web_link(url), None, "{url}");
         }
+        assert_eq!(web_link("https://{tenant}.example.com/login"), None);
         assert_eq!(web_link(&format!("https://{}.com", "a".repeat(300))), None);
         assert_eq!(
             web_link(&format!("https://a.com/{}", "a".repeat(8192))),
