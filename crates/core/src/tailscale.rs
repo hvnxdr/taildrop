@@ -27,6 +27,18 @@ pub struct TailscaleStatus {
 }
 
 impl TailscaleStatus {
+    /// Fail when Tailscale is logged out or still starting. It then answers with an empty device
+    /// list, which callers must not mistake for a tailnet without other devices.
+    pub(crate) fn require_connected(self) -> Result<Self> {
+        if self.self_ipv4().is_none() && !self.backend_state.eq_ignore_ascii_case("running") {
+            return Err(anyhow!(
+                "Tailscale is not connected ({})",
+                self.backend_state
+            ));
+        }
+        Ok(self)
+    }
+
     pub fn self_ipv4(&self) -> Option<Ipv4Addr> {
         self.self_peer.as_ref().and_then(|p| p.ipv4)
     }
@@ -123,15 +135,22 @@ pub async fn discover_status() -> Result<TailscaleStatus> {
 
     #[cfg(all(unix, not(target_os = "android")))]
     {
+        // `/var/run` is usually a link to `/run`; don't wait for the same socket twice.
+        let mut tried = None;
         for sock in [
             "/run/tailscale/tailscaled.sock",
             "/var/run/tailscale/tailscaled.sock",
         ] {
-            if Path::new(sock).exists()
-                && let Ok(status) = query_unix_socket(sock).await
-            {
+            let Ok(path) = Path::new(sock).canonicalize() else {
+                continue;
+            };
+            if tried.as_ref() == Some(&path) {
+                continue;
+            }
+            if let Ok(status) = query_unix_socket(&path).await {
                 return Ok(status);
             }
+            tried = Some(path);
         }
     }
 
@@ -140,7 +159,7 @@ pub async fn discover_status() -> Result<TailscaleStatus> {
 }
 
 #[cfg(unix)]
-async fn query_unix_socket(socket_path: &str) -> Result<TailscaleStatus> {
+async fn query_unix_socket(socket_path: &Path) -> Result<TailscaleStatus> {
     use tokio::net::UnixStream;
 
     // HTTP/1.0, so the server can't chunk the body: it ends when the connection closes.
@@ -148,7 +167,7 @@ async fn query_unix_socket(socket_path: &str) -> Result<TailscaleStatus> {
     let exchange = async {
         let mut stream = UnixStream::connect(socket_path)
             .await
-            .with_context(|| format!("failed to connect to {socket_path}"))?;
+            .with_context(|| format!("failed to connect to {}", socket_path.display()))?;
         stream.write_all(req.as_bytes()).await?;
         let mut buf = Vec::new();
         stream.take(16 * 1024 * 1024).read_to_end(&mut buf).await?;
@@ -272,6 +291,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn logged_out_is_not_an_empty_tailnet() {
+        let status = |json: &str| parse_status_json(json.as_bytes()).unwrap();
+        let logged_out = r#"{"BackendState": "NeedsLogin", "Self": {}, "Peer": null}"#;
+        let err = status(logged_out).require_connected().unwrap_err();
+        assert!(err.to_string().contains("NeedsLogin"), "{err}");
+
+        let alone = r#"{"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.0.1"]}, "Peer": null}"#;
+        assert!(status(alone).require_connected().is_ok());
+    }
+
     /// Answers one request on a throwaway socket the way Go's server does: chunked for
     /// HTTP/1.1, delimited by closing the connection for HTTP/1.0.
     #[cfg(unix)]
@@ -296,7 +326,7 @@ mod tests {
             };
             stream.write_all(reply.as_bytes()).await.unwrap();
         });
-        let result = query_unix_socket(path.to_str().unwrap()).await;
+        let result = query_unix_socket(&path).await;
         server.await.unwrap();
         result
     }
