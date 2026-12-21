@@ -1,17 +1,19 @@
 //! Cross-platform self-updater backed by GitHub Releases.
 //!
 //! - Checks `https://api.github.com/repos/hvnxdr/taildrop/releases/latest`
-//! - Streams downloads with live progress
+//! - Streams downloads with live progress and verifies them against the release's `SHA256SUMS`
 //! - On Android: stages the APK into `TAILDROP_CONFIG_DIR/taildrop-update.apk` and signals
 //!   `TaildropActivity` (`.install-apk`) to commit Android's `PackageInstaller` session
 //! - On Linux: extracts the release tarball, atomically replaces `taildrop` and `taildrop-app`
 //!   in the install directory, and either returns (CLI) or relaunches the app.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 
 /// Set on the app an in-app update relaunches, so it waits for the old process to exit.
@@ -28,6 +30,8 @@ fn is_relaunched_value(value: Option<&std::ffi::OsStr>) -> bool {
 
 const RELEASES_LATEST_URL: &str = "https://api.github.com/repos/hvnxdr/taildrop/releases/latest";
 const RELEASES_TAG_URL: &str = "https://api.github.com/repos/hvnxdr/taildrop/releases/tags";
+const CHECKSUMS_ASSET: &str = "SHA256SUMS";
+const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AvailableUpdate {
@@ -43,6 +47,22 @@ pub enum InstallMode {
     CliInPlace,
     /// Replace binaries in place and relaunch the current executable (for `taildrop-app`).
     AppAndRelaunch,
+}
+
+/// A checksum-verified update waiting to be installed.
+#[derive(Debug)]
+pub struct DownloadedUpdate {
+    path: PathBuf,
+    /// Private directory holding `path`, removed on drop. `None` on Android, where the
+    /// Kotlin host reads the APK from a fixed path after we return.
+    _dir: Option<TempDir>,
+}
+
+impl DownloadedUpdate {
+    /// Delete the download without installing it.
+    pub fn discard(self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 pub fn platform_target_label() -> &'static str {
@@ -246,20 +266,34 @@ pub async fn download_and_install<F>(
 where
     F: FnMut(u64, u64) + Send,
 {
-    let final_path = download_update(current_version, update, on_progress).await?;
-    install_downloaded_update(final_path, mode, &update.version).await
+    let downloaded = download_update(current_version, update, on_progress).await?;
+    install_downloaded_update(downloaded, mode, &update.version).await
 }
 
-/// Download an update archive to disk while reporting progress, without installing it yet.
+/// Download an update to disk and verify it while reporting progress, without installing it yet.
 pub async fn download_update<F>(
     current_version: &str,
     update: &AvailableUpdate,
-    mut on_progress: F,
-) -> Result<PathBuf>
+    on_progress: F,
+) -> Result<DownloadedUpdate>
+where
+    F: FnMut(u64, u64) + Send,
+{
+    download_update_in(&download_root()?, current_version, update, on_progress).await
+}
+
+async fn download_update_in<F>(
+    root: &Path,
+    current_version: &str,
+    update: &AvailableUpdate,
+    on_progress: F,
+) -> Result<DownloadedUpdate>
 where
     F: FnMut(u64, u64) + Send,
 {
     let client = build_client(current_version)?;
+    let expected = fetch_checksum(&client, &update.download_url).await?;
+
     let resp = client
         .get(&update.download_url)
         .send()
@@ -269,41 +303,107 @@ where
         bail!("download failed (HTTP {})", resp.status());
     }
 
+    let (part_path, downloaded) = download_target(root)?;
+    let result = async {
+        let actual = stream_to_file(resp, &part_path, update.size_bytes, on_progress).await?;
+        if actual != expected {
+            bail!("checksum mismatch for the update (expected {expected}, got {actual})");
+        }
+        tokio::fs::rename(&part_path, &downloaded.path).await?;
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&part_path).await;
+    }
+    result.map(|()| downloaded)
+}
+
+/// Fetch the SHA-256 that the release's `SHA256SUMS` lists for the asset at `download_url`.
+async fn fetch_checksum(client: &reqwest::Client, download_url: &str) -> Result<String> {
+    let (release_url, asset) = download_url
+        .rsplit_once('/')
+        .context("invalid update download URL")?;
+    let resp = client
+        .get(format!("{release_url}/{CHECKSUMS_ASSET}"))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .with_context(|| format!("failed to download {CHECKSUMS_ASSET}"))?;
+    if !resp.status().is_success() {
+        bail!(
+            "cannot verify update: {CHECKSUMS_ASSET} download failed (HTTP {})",
+            resp.status()
+        );
+    }
+
+    let mut body = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.with_context(|| format!("error while downloading {CHECKSUMS_ASSET}"))?;
+        if body.len() + chunk.len() > MAX_CHECKSUMS_BYTES {
+            bail!("cannot verify update: {CHECKSUMS_ASSET} is too large");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    parse_checksum(&String::from_utf8_lossy(&body), asset)
+}
+
+fn parse_checksum(sums: &str, asset: &str) -> Result<String> {
+    let mut found = None;
+    for line in sums.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(hash), Some(name)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if name.strip_prefix('*').unwrap_or(name) != asset {
+            continue;
+        }
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("cannot verify update: malformed {CHECKSUMS_ASSET} entry for {asset}");
+        }
+        let hash = hash.to_ascii_lowercase();
+        if found.as_ref().is_some_and(|previous| *previous != hash) {
+            bail!("cannot verify update: conflicting {CHECKSUMS_ASSET} entries for {asset}");
+        }
+        found = Some(hash);
+    }
+    found.with_context(|| {
+        format!("cannot verify update: {CHECKSUMS_ASSET} has no entry for {asset}")
+    })
+}
+
+/// Write the response body to `path`, returning the SHA-256 of the bytes written.
+async fn stream_to_file<F>(
+    resp: reqwest::Response,
+    path: &Path,
+    size_bytes: Option<u64>,
+    mut on_progress: F,
+) -> Result<String>
+where
+    F: FnMut(u64, u64) + Send,
+{
     let total = resp
         .content_length()
         .filter(|&n| n > 0)
-        .or(update.size_bytes)
+        .or(size_bytes)
         .unwrap_or(0);
 
-    let (part_path, final_path) = download_target_paths()?;
-    if let Some(parent) = part_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let _ = tokio::fs::remove_file(&part_path).await;
-
-    let mut file = tokio::fs::File::create(&part_path)
+    let _ = tokio::fs::remove_file(path).await;
+    let mut file = tokio::fs::File::create(path)
         .await
-        .with_context(|| format!("failed to create {}", part_path.display()))?;
+        .with_context(|| format!("failed to create {}", path.display()))?;
 
     let mut stream = resp.bytes_stream();
+    let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
     let mut last_emit = Instant::now();
     on_progress(0, total);
 
     while let Some(chunk) = stream.next().await {
-        let bytes = match chunk.context("error while downloading update") {
-            Ok(b) => b,
-            Err(err) => {
-                drop(file);
-                let _ = tokio::fs::remove_file(&part_path).await;
-                return Err(err);
-            }
-        };
-        if let Err(err) = file.write_all(&bytes).await {
-            drop(file);
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(err.into());
-        }
+        let bytes = chunk.context("error while downloading update")?;
+        file.write_all(&bytes).await?;
+        hasher.update(&bytes);
         downloaded += bytes.len() as u64;
         if last_emit.elapsed() >= Duration::from_millis(100) {
             on_progress(downloaded, total);
@@ -313,46 +413,70 @@ where
     file.flush().await?;
     drop(file);
     on_progress(downloaded, total.max(downloaded));
-
-    let _ = tokio::fs::remove_file(&final_path).await;
-    tokio::fs::rename(&part_path, &final_path).await?;
-    Ok(final_path)
+    Ok(hex::encode(hasher.finalize()))
 }
 
-/// Apply an update archive previously fetched with [`download_update`].
+/// Apply an update previously fetched with [`download_update`].
 pub async fn install_downloaded_update(
-    archive_path: PathBuf,
+    update: DownloadedUpdate,
     mode: InstallMode,
     version: &str,
 ) -> Result<String> {
-    apply_downloaded_update(archive_path, mode, version).await
+    apply_downloaded_update(update, mode, version).await
 }
 
-fn download_target_paths() -> Result<(PathBuf, PathBuf)> {
+fn download_root() -> Result<PathBuf> {
     #[cfg(target_os = "android")]
     {
-        let dir = PathBuf::from(
+        Ok(PathBuf::from(
             std::env::var_os("TAILDROP_CONFIG_DIR")
                 .context("TAILDROP_CONFIG_DIR is not set on Android")?,
-        );
-        Ok((
-            dir.join("taildrop-update.apk.part"),
-            dir.join("taildrop-update.apk"),
         ))
     }
     #[cfg(not(target_os = "android"))]
     {
-        let dir = std::env::temp_dir().join("taildrop-update");
+        Ok(std::env::temp_dir())
+    }
+}
+
+/// Where to write the download, and where it goes once verified.
+fn download_target(root: &Path) -> Result<(PathBuf, DownloadedUpdate)> {
+    #[cfg(target_os = "android")]
+    {
+        std::fs::create_dir_all(root)?;
         Ok((
-            dir.join("taildrop-update.tar.gz.part"),
-            dir.join("taildrop-update.tar.gz"),
+            root.join("taildrop-update.apk.part"),
+            DownloadedUpdate {
+                path: root.join("taildrop-update.apk"),
+                _dir: None,
+            },
+        ))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("taildrop-update-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder
+            .tempdir_in(root)
+            .with_context(|| format!("failed to create a directory in {}", root.display()))?;
+        Ok((
+            dir.path().join("taildrop-update.tar.gz.part"),
+            DownloadedUpdate {
+                path: dir.path().join("taildrop-update.tar.gz"),
+                _dir: Some(dir),
+            },
         ))
     }
 }
 
 #[cfg(target_os = "android")]
 async fn apply_downloaded_update(
-    _apk_path: PathBuf,
+    _update: DownloadedUpdate,
     _mode: InstallMode,
     _version: &str,
 ) -> Result<String> {
@@ -373,50 +497,31 @@ async fn apply_downloaded_update(
 
 #[cfg(all(unix, not(target_os = "android")))]
 async fn apply_downloaded_update(
-    archive_path: PathBuf,
+    update: DownloadedUpdate,
     mode: InstallMode,
     version: &str,
 ) -> Result<String> {
     let version = version.to_string();
-    tokio::task::spawn_blocking(move || apply_linux_tarball(&archive_path, mode, &version))
+    tokio::task::spawn_blocking(move || apply_linux_tarball(update, mode, &version))
         .await
         .context("update installer task panicked")?
 }
 
 #[cfg(all(unix, not(target_os = "android")))]
 fn apply_linux_tarball(
-    archive_path: &std::path::Path,
+    update: DownloadedUpdate,
     mode: InstallMode,
     version: &str,
 ) -> Result<String> {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
-    let extract_dir = archive_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("/tmp"))
-        .join("extracted");
-    let _ = std::fs::remove_dir_all(&extract_dir);
-    std::fs::create_dir_all(&extract_dir)?;
-
-    struct Cleanup<'a> {
-        extract_dir: &'a std::path::Path,
-        archive_path: &'a std::path::Path,
-    }
-    impl Drop for Cleanup<'_> {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(self.extract_dir);
-            let _ = std::fs::remove_file(self.archive_path);
-        }
-    }
-    let _cleanup = Cleanup {
-        extract_dir: &extract_dir,
-        archive_path,
-    };
+    let extract_dir = update.path.with_file_name("extracted");
+    std::fs::create_dir(&extract_dir)?;
 
     let output = Command::new("tar")
         .arg("-xzf")
-        .arg(archive_path)
+        .arg(&update.path)
         .arg("-C")
         .arg(&extract_dir)
         .output()
@@ -439,16 +544,12 @@ fn apply_linux_tarball(
     let (update_cli, update_app) = match mode {
         InstallMode::CliInPlace => {
             if !new_cli.is_file() {
-                let _ = std::fs::remove_dir_all(&extract_dir);
-                let _ = std::fs::remove_file(archive_path);
                 bail!("downloaded archive does not contain `taildrop`");
             }
             (true, new_app.is_file())
         }
         InstallMode::AppAndRelaunch => {
             if !new_app.is_file() {
-                let _ = std::fs::remove_dir_all(&extract_dir);
-                let _ = std::fs::remove_file(archive_path);
                 bail!("downloaded archive does not contain `taildrop-app`");
             }
             (new_cli.is_file(), true)
@@ -473,14 +574,7 @@ fn apply_linux_tarball(
 
     let mut staged_binaries: Vec<(PathBuf, PathBuf)> = Vec::new();
     if update_cli {
-        match stage(&new_cli, &cli_dest) {
-            Ok(staged) => staged_binaries.push((staged, cli_dest.clone())),
-            Err(err) => {
-                let _ = std::fs::remove_dir_all(&extract_dir);
-                let _ = std::fs::remove_file(archive_path);
-                return Err(err);
-            }
-        }
+        staged_binaries.push((stage(&new_cli, &cli_dest)?, cli_dest.clone()));
     }
     if update_app {
         match stage(&new_app, &app_dest) {
@@ -489,8 +583,6 @@ fn apply_linux_tarball(
                 for (staged, _) in &staged_binaries {
                     let _ = std::fs::remove_file(staged);
                 }
-                let _ = std::fs::remove_dir_all(&extract_dir);
-                let _ = std::fs::remove_file(archive_path);
                 return Err(err);
             }
         }
@@ -501,14 +593,12 @@ fn apply_linux_tarball(
             for (remaining, _) in &staged_binaries {
                 let _ = std::fs::remove_file(remaining);
             }
-            let _ = std::fs::remove_dir_all(&extract_dir);
-            let _ = std::fs::remove_file(archive_path);
             return Err(err).with_context(|| format!("failed to replace {}", dest.display()));
         }
     }
 
-    let _ = std::fs::remove_dir_all(&extract_dir);
-    let _ = std::fs::remove_file(archive_path);
+    // `process::exit` skips destructors, so clean up before relaunching.
+    drop(update);
 
     match mode {
         InstallMode::CliInPlace => Ok(format!("Updated to v{version}")),
@@ -527,7 +617,7 @@ fn apply_linux_tarball(
 
 #[cfg(not(unix))]
 async fn apply_downloaded_update(
-    _archive_path: PathBuf,
+    _update: DownloadedUpdate,
     _mode: InstallMode,
     _version: &str,
 ) -> Result<String> {
@@ -640,5 +730,122 @@ mod tests {
         assert!(!is_relaunched_value(Some(OsStr::new("0"))));
         assert!(!is_relaunched_value(Some(OsStr::new("true"))));
         assert!(!is_relaunched_value(Some(OsStr::new(" 1 "))));
+    }
+
+    const ASSET: &str = "taildrop-linux-x86_64.tar.gz";
+    const BODY: &[u8] = b"not really a tarball";
+
+    /// Serve `BODY` and, if given, `SHA256SUMS` on loopback.
+    async fn serve(sums: Option<String>) -> AvailableUpdate {
+        use axum::routing::get;
+
+        let mut router = axum::Router::new().route(&format!("/{ASSET}"), get(|| async { BODY }));
+        if let Some(sums) = sums {
+            router = router.route("/SHA256SUMS", get(move || async move { sums }));
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        AvailableUpdate {
+            version: "9.9.9".to_string(),
+            download_url: format!("http://{addr}/{ASSET}"),
+            size_bytes: None,
+            notes: None,
+        }
+    }
+
+    async fn download(root: &Path, sums: Option<String>) -> Result<DownloadedUpdate> {
+        let update = serve(sums).await;
+        download_update_in(root, "0.1.0", &update, |_, _| {}).await
+    }
+
+    fn body_hash() -> String {
+        hex::encode(Sha256::digest(BODY))
+    }
+
+    fn is_empty(dir: &Path) -> bool {
+        std::fs::read_dir(dir).unwrap().next().is_none()
+    }
+
+    #[test]
+    fn parse_checksum_reads_both_name_forms_and_fails_closed() {
+        let hash = "a".repeat(64);
+        for line in [
+            format!("{hash}  {ASSET}"),
+            format!("{hash} *{ASSET}"),
+            format!("{}  {ASSET}\r\n", hash.to_uppercase()),
+        ] {
+            let sums = format!("{}  install.sh\n{line}\n", "b".repeat(64));
+            assert_eq!(parse_checksum(&sums, ASSET).unwrap(), hash, "{line}");
+        }
+
+        for sums in [
+            String::new(),
+            format!("{hash}  {ASSET}.sig"),
+            format!("{hash}  **{ASSET}"),
+            format!("{}  {ASSET}", &hash[1..]),
+            format!("{}  {ASSET}", "g".repeat(64)),
+            format!("{hash}  {ASSET}\n{}  {ASSET}", "b".repeat(64)),
+        ] {
+            assert!(parse_checksum(&sums, ASSET).is_err(), "{sums}");
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_download_lands_in_a_private_unique_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let sums = format!("{} *{ASSET}\n", body_hash());
+        let first = download(root.path(), Some(sums.clone())).await.unwrap();
+        let second = download(root.path(), Some(sums)).await.unwrap();
+
+        let dir = first.path.parent().unwrap().to_path_buf();
+        assert_ne!(dir, second.path.parent().unwrap());
+        assert_eq!(dir.parent(), Some(root.path()));
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert_eq!(std::fs::read(&first.path).unwrap(), BODY);
+
+        drop(first);
+        assert!(!dir.exists());
+        second.discard();
+        assert!(is_empty(root.path()));
+    }
+
+    #[tokio::test]
+    async fn unverifiable_download_is_rejected_and_removed() {
+        let wrong = "0".repeat(64);
+        let oversized = format!(
+            "{}  {ASSET}\n{}",
+            body_hash(),
+            " ".repeat(MAX_CHECKSUMS_BYTES)
+        );
+        for (sums, message) in [
+            (Some(format!("{wrong}  {ASSET}")), "checksum mismatch"),
+            (Some(format!("{wrong}  install.sh")), "has no entry"),
+            (Some(format!("nope  {ASSET}")), "malformed"),
+            (Some(oversized), "too large"),
+            (None, "HTTP 404"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let err = download(root.path(), sums).await.unwrap_err();
+            assert!(err.to_string().contains(message), "{err}");
+            assert!(is_empty(root.path()), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_install_removes_the_download() {
+        let root = tempfile::tempdir().unwrap();
+        let sums = format!("{}  {ASSET}", body_hash());
+        let downloaded = download(root.path(), Some(sums)).await.unwrap();
+
+        let err = install_downloaded_update(downloaded, InstallMode::CliInPlace, "9.9.9")
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("tar -xzf"), "{err}");
+        assert!(is_empty(root.path()));
     }
 }

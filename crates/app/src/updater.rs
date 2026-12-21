@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 
+use taildrop_core::updater::DownloadedUpdate;
 use taildrop_core::updater::InstallMode;
 pub(crate) use taildrop_core::updater::{AvailableUpdate, platform_target_label};
 #[cfg(test)]
@@ -15,7 +16,7 @@ pub(crate) async fn download_update<F>(
     current_version: &str,
     update: &AvailableUpdate,
     on_progress: F,
-) -> Result<std::path::PathBuf>
+) -> Result<DownloadedUpdate>
 where
     F: FnMut(u64, u64) + Send,
 {
@@ -23,11 +24,11 @@ where
 }
 
 pub(crate) async fn install_downloaded_update(
-    archive_path: std::path::PathBuf,
+    downloaded: DownloadedUpdate,
     version: &str,
 ) -> Result<String> {
     taildrop_core::updater::install_downloaded_update(
-        archive_path,
+        downloaded,
         InstallMode::AppAndRelaunch,
         version,
     )

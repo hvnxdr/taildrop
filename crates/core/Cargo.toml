@@ -19,6 +19,7 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile = "3"
 thiserror.workspace = true
 tokio = { workspace = true }
 tokio-util.workspace = true
@@ -28,4 +29,3 @@ uuid.workspace = true
 
 [dev-dependencies]
 tear-pbt.workspace = true
-tempfile = "3"
