@@ -910,7 +910,7 @@ impl TaildropNode {
                 return Err(anyhow!("{} is not a regular file", path.display()));
             }
             let file_id = Uuid::new_v4().to_string();
-            let sha256 = hash_file(&path).await.ok();
+            let sha256 = Some(hash_file(&path, meta.len()).await?);
             metas.push(FileMeta {
                 id: file_id.clone(),
                 name: file_name.clone(),

@@ -50,9 +50,29 @@ async fn fetch_inbox(client: &mut ControlClient) -> CliResult<Vec<Value>> {
     serialize_items(&items)
 }
 
+async fn count_pending(client: &mut ControlClient) -> CliResult<usize> {
+    let status = client
+        .status()
+        .await
+        .map_err(|err| CliError::general(err.context("failed to read daemon status")))?;
+    Ok(status.pending_inbox)
+}
+
+/// One reply can't hold every offer when several are huge.
+fn note_unlisted(pending: usize, listed: usize) {
+    if pending > listed {
+        eprintln!(
+            "note: {} more pending offers don't fit in this list; they show up once others are handled",
+            pending - listed
+        );
+    }
+}
+
 async fn list(ctx: &AppContext) -> CliResult<()> {
     let mut client = connect_client(ctx).await?;
+    let pending = count_pending(&mut client).await?;
     let values = fetch_inbox(&mut client).await?;
+    note_unlisted(pending, values.len());
 
     if ctx.output.is_json() {
         return ctx.output.print_json(&values);
@@ -105,6 +125,11 @@ async fn accept_or_reject(
     let mut client = connect_client(ctx).await?;
 
     let single = offer_id.is_some();
+    let pending = if all {
+        count_pending(&mut client).await?
+    } else {
+        0
+    };
     let mut ids: Vec<Uuid> = if all {
         let values = fetch_inbox(&mut client).await?;
         values.iter().filter_map(extract_offer_uuid).collect()
@@ -143,6 +168,9 @@ async fn accept_or_reject(
         }
     };
 
+    if ctx.dry_run && all {
+        note_unlisted(pending, ids.len());
+    }
     let mut done = 0;
     while !ctx.dry_run && done < ids.len() {
         for id in &ids[done..] {
@@ -158,13 +186,17 @@ async fn accept_or_reject(
             }
         }
         done = ids.len();
-        if all {
-            // Several huge offers don't fit in one listing; the rest show up now.
-            let values = fetch_inbox(&mut client).await?;
+        // Offers left out of the listing show up now. Stopping at the initial count leaves alone
+        // those that arrive meanwhile.
+        if done < pending {
+            let values = fetch_inbox(&mut client).await.map_err(|err| {
+                err.with_hint(format!("{done} of {pending} offers were already handled"))
+            })?;
             let more: Vec<Uuid> = values
                 .iter()
                 .filter_map(extract_offer_uuid)
                 .filter(|id| !ids.contains(id))
+                .take(pending - done)
                 .collect();
             ids.extend(more);
         }

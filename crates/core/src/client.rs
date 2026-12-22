@@ -246,7 +246,7 @@ async fn pull_single_file(
     }
 
     if let Some(expected_sha) = &file.sha256 {
-        let actual_sha = hash_file(&part_path).await?;
+        let actual_sha = hash_file(&part_path, file.size).await?;
         if !actual_sha.eq_ignore_ascii_case(expected_sha) {
             let _ = fs::remove_file(&part_path).await;
             return Err(anyhow!(
@@ -261,10 +261,12 @@ async fn pull_single_file(
     Ok(final_path)
 }
 
-pub async fn hash_file(path: &Path) -> Result<String> {
-    let mut f = fs::File::open(path)
+/// SHA-256 of the first `len` bytes, so a file that is still growing hashes as it was offered.
+pub async fn hash_file(path: &Path, len: u64) -> Result<String> {
+    let f = fs::File::open(path)
         .await
         .with_context(|| format!("failed to open {} for hashing", path.display()))?;
+    let mut f = f.take(len);
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -273,6 +275,9 @@ pub async fn hash_file(path: &Path) -> Result<String> {
             break;
         }
         hasher.update(&buf[..n]);
+    }
+    if f.limit() > 0 {
+        return Err(anyhow!("{} shrank while it was read", path.display()));
     }
     Ok(hex::encode(hasher.finalize()))
 }
@@ -400,6 +405,16 @@ mod tests {
 
     fn is_empty(dir: &Path) -> bool {
         std::fs::read_dir(dir).unwrap().next().is_none()
+    }
+
+    #[tokio::test]
+    async fn a_file_that_grows_before_hashing_hashes_as_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.log");
+        std::fs::write(&path, b"as offered, and more").unwrap();
+        let hash = hash_file(&path, 10).await.unwrap();
+        assert_eq!(hash, hex::encode(Sha256::digest(b"as offered")));
+        assert!(hash_file(&path, 100).await.is_err());
     }
 
     #[tokio::test]

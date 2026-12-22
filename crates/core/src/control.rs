@@ -8,7 +8,7 @@ use serde_json::Value;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::node::{DropRecord, DropStatus, TaildropNode};
+use crate::node::{DropDirection, DropRecord, DropStatus, TaildropNode};
 #[cfg(unix)]
 use crate::protocol::OfferTooLarge;
 use crate::protocol::{
@@ -477,7 +477,8 @@ async fn handle_control_request(node: &TaildropNode, request: ControlRequest) ->
             }
             // The app takes its approval prompts from here, so those must not be left out.
             fit_frame(history, |record| {
-                matches!(record.status, DropStatus::PendingApproval)
+                record.direction == DropDirection::Incoming
+                    && matches!(record.status, DropStatus::PendingApproval)
             })
         }
         ControlRequest::AddPeer { target } => {
@@ -1193,7 +1194,14 @@ mod tests {
             offer_id: Uuid::new_v4(),
             saved_paths: vec![PathBuf::from("a".repeat(MAX_CONTROL_LINE_BYTES))],
         };
-        write_control_event(&mut writer, &event).await.unwrap();
+        // Nothing reads the socket yet, so writing the whole event would block.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            write_control_event(&mut writer, &event),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let mut line = String::new();
         read_capped_line(&mut BufReader::new(client), &mut line)
             .await
