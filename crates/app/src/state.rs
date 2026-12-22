@@ -1,11 +1,12 @@
 //! UI state, background commands, drop-event reduction and the headless demo scene.
 
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rune::{FileHandle, SharedContent, TextEdit};
+use rune::{FileHandle, SharedContent, TextEdit, Tx};
 use taildrop_core::identity::default_device_name;
 use taildrop_core::{
     DropDirection, DropEvent, DropRecord, DropStatus, FileMeta, OfferPayload, OfferRequest,
@@ -94,6 +95,142 @@ pub(crate) fn classify_quick(input: &str) -> QuickPayload {
     }
 }
 
+/// What a received link or text offers: Copy always, Open only for a web link.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Received<'a> {
+    Text(&'a str),
+    Link { url: &'a str, web: Option<WebLink> },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WebLink {
+    /// The parsed form, so what opens is what `host` was read from.
+    pub(crate) url: String,
+    pub(crate) host: String,
+}
+
+pub(crate) fn received(record: &DropRecord) -> Option<Received<'_>> {
+    if record.direction != DropDirection::Incoming
+        || !matches!(record.status, DropStatus::Completed)
+    {
+        return None;
+    }
+    match &record.payload {
+        OfferPayload::Files { .. } => None,
+        OfferPayload::Text { text } => Some(Received::Text(text)),
+        OfferPayload::Link { url, .. } => Some(Received::Link {
+            url,
+            web: web_link(url),
+        }),
+    }
+}
+
+/// Sender-supplied, so only `http` and `https` may reach the system's URL handler.
+pub(crate) fn web_link(url: &str) -> Option<WebLink> {
+    let url = reqwest::Url::parse(url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    // Longer than DNS allows: not a real host, and too long to show in full. Rune refuses hosts
+    // with empty labels or these characters.
+    let host = url.host_str().filter(|host| {
+        host.len() <= 253
+            && !host.starts_with('.')
+            && !host.contains("..")
+            && !host.contains(['"', '`', '{', '}'])
+    })?;
+    let host = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    let url = encode_for_opening(url.as_str());
+    (url.len() <= 8192 && !url.contains("%00")).then_some(WebLink { url, host })
+}
+
+/// Percent-encode what the URL standard lets through in a path, query or fragment but
+/// [`Tx::open_url_then`] refuses, such as `?filter[]=a` or a bare `%`.
+fn encode_for_opening(url: &str) -> String {
+    let authority = url.find("://").map_or(0, |i| i + 3);
+    let tail = url[authority..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| authority + i);
+    let mut out = String::with_capacity(url.len());
+    for (i, ch) in url.char_indices() {
+        let escaped = |at: usize| {
+            url.as_bytes()
+                .get(at)
+                .is_some_and(|byte| byte.is_ascii_hexdigit())
+        };
+        let encode = match ch {
+            '%' => !(escaped(i + 1) && escaped(i + 2)),
+            '[' | ']' | '{' | '}' | '|' | '\\' | '^' | '`' => i >= tail,
+            _ => false,
+        };
+        if encode {
+            out.push_str(&format!("%{:02X}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Android 13 and later confirm clipboard writes themselves.
+fn system_confirms_copy() -> bool {
+    cfg!(target_os = "android")
+        && std::env::var("TAILDROP_ANDROID_SDK")
+            .ok()
+            .and_then(|sdk| sdk.parse::<u32>().ok())
+            .is_some_and(|sdk| sdk >= 33)
+}
+
+const COPY_FAILED: &str = "Couldn't copy the ";
+const OPEN_FAILED: &str = "Couldn't open the link: ";
+
+/// Drop a failure notice once a retry worked; notices don't time out.
+fn clear_failure(s: &mut State, prefix: &str) {
+    if s.notice
+        .as_ref()
+        .is_some_and(|n| n.kind == NoticeKind::Error && n.text.starts_with(prefix))
+    {
+        s.notice = None;
+    }
+}
+
+pub(crate) fn copy_received(s: &mut State, tx: &mut Tx, offer_id: Uuid) {
+    let record = s.records.iter().find(|record| record.offer_id == offer_id);
+    let (content, what) = match record.and_then(received) {
+        Some(Received::Text(text)) => (text.to_string(), "text"),
+        Some(Received::Link { url, .. }) => (url.to_string(), "link"),
+        None => return,
+    };
+    tx.copy_then(content, move |s: &mut State, result, _tx| match result {
+        Ok(()) if system_confirms_copy() => clear_failure(s, COPY_FAILED),
+        Ok(()) => s.notice = Some(Notice::success(format!("Copied {what}"))),
+        Err(err) => s.notice = Some(Notice::error(format!("{COPY_FAILED}{what}: {err}"))),
+    });
+}
+
+pub(crate) fn open_link(s: &mut State, tx: &mut Tx, offer_id: Uuid) {
+    let record = s.records.iter().find(|record| record.offer_id == offer_id);
+    let Some(Received::Link {
+        web: Some(link), ..
+    }) = record.and_then(received)
+    else {
+        return;
+    };
+    let failed = |s: &mut State, err: rune::OpenUrlError| {
+        s.notice = Some(Notice::error(format!("{OPEN_FAILED}{err}")));
+    };
+    let opened = tx.open_url_then(&link.url, move |s: &mut State, result, _tx| match result {
+        Ok(()) => clear_failure(s, OPEN_FAILED),
+        Err(err) => failed(s, err),
+    });
+    if let Err(err) = opened {
+        failed(s, err);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NoticeKind {
     Info,
@@ -163,6 +300,8 @@ pub(crate) struct State {
     /// Status events for offers not in `records` yet: their arrival was lost when the event
     /// stream lagged. Applied when a resync brings the offer in (see `merge_records`).
     pub(crate) unmatched_events: Vec<DropEvent>,
+    /// Received texts the user opened past the collapsed line limit.
+    pub(crate) expanded_texts: HashSet<Uuid>,
 }
 
 pub(crate) fn current_app_version() -> String {
@@ -201,6 +340,7 @@ pub(crate) fn init() -> State {
         drop_hover: false,
         notice: None,
         unmatched_events: Vec::new(),
+        expanded_texts: HashSet::new(),
     }
 }
 
@@ -1034,6 +1174,59 @@ pub(crate) fn statuses_scene(s: &mut State) {
     ];
 }
 
+pub(crate) fn received_scene(s: &mut State) {
+    demo_scene(s);
+    let now = unix_now();
+    let record = |id, payload, age| {
+        demo_record(
+            id,
+            DropDirection::Incoming,
+            "Pixel 9",
+            payload,
+            DropStatus::Completed,
+            Vec::new(),
+            now.saturating_sub(age),
+        )
+    };
+    let link = |url: &str, title: Option<&str>| OfferPayload::Link {
+        url: url.into(),
+        title: title.map(Into::into),
+    };
+    s.records = vec![
+        record(
+            0x21,
+            OfferPayload::Text {
+                text: "Meeting notes for Thursday:\n1. Ship the release build\n2. Update the \
+                       install guide with the new port\n3. Book the room for the demo\n4. Send \
+                       the recap to everyone who missed it"
+                    .into(),
+            },
+            20,
+        ),
+        record(
+            0x22,
+            link("https://bank.example@evil.example/login", None),
+            60,
+        ),
+        record(
+            0x23,
+            link(
+                "https://accounts.example.com.signin.session.verify.account.update.evil.example/a?b=1",
+                Some("Your account statement"),
+            ),
+            120,
+        ),
+        record(0x24, link("ftp://files.example.org/archive.zip", None), 300),
+        record(
+            0x25,
+            OfferPayload::Text {
+                text: "Wi-Fi code: maple-1234".into(),
+            },
+            600,
+        ),
+    ];
+}
+
 pub(crate) fn drop_overlay_scene(s: &mut State) {
     demo_scene(s);
     s.drop_hover = true;
@@ -1106,5 +1299,85 @@ mod tests {
         s.notice = Some(Notice::error("Transfer failed: timeout"));
         set_connection_wait_notice(&mut s, "Waiting for service".into(), Some(restart_msg));
         assert_eq!(s.notice, Some(Notice::info("Waiting for service")));
+    }
+
+    fn incoming(payload: OfferPayload, status: DropStatus) -> DropRecord {
+        demo_record(
+            1,
+            DropDirection::Incoming,
+            "Pixel 9",
+            payload,
+            status,
+            Vec::new(),
+            0,
+        )
+    }
+
+    fn link(url: &str) -> OfferPayload {
+        OfferPayload::Link {
+            url: url.into(),
+            title: None,
+        }
+    }
+
+    #[test]
+    fn only_completed_incoming_links_and_texts_get_actions() {
+        let text = OfferPayload::Text {
+            text: "line one\nline two".into(),
+        };
+        let done = incoming(text.clone(), DropStatus::Completed);
+        assert_eq!(received(&done), Some(Received::Text("line one\nline two")));
+
+        for status in [DropStatus::PendingApproval, DropStatus::Rejected] {
+            assert_eq!(
+                received(&incoming(link("https://example.com"), status)),
+                None
+            );
+        }
+        let mut sent = incoming(text, DropStatus::Completed);
+        sent.direction = DropDirection::Outgoing;
+        assert_eq!(received(&sent), None);
+        let files = OfferPayload::Files { files: Vec::new() };
+        assert_eq!(received(&incoming(files, DropStatus::Completed)), None);
+    }
+
+    #[test]
+    fn only_web_links_can_be_opened_and_show_the_real_host() {
+        let host = |url| web_link(url).map(|link| link.host);
+        assert_eq!(host("https://bank.com@evil.com/x"), Some("evil.com".into()));
+        assert_eq!(
+            host("https://a:b@bank.com:443@evil.com"),
+            Some("evil.com".into())
+        );
+        assert_eq!(
+            host("HTTP://Example.COM:8080/a b"),
+            Some("example.com:8080".into())
+        );
+        assert_eq!(host("https://evil.com\\@bank.com"), Some("evil.com".into()));
+        assert_eq!(
+            host("https://b\u{430}nk.com"),
+            Some("xn--bnk-6cd.com".into())
+        );
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "mailto:a@example.com",
+            "httpx://example.com",
+            "intent://example.com",
+            "example.com",
+            "https://",
+            "https://a..example.com",
+            "https://.example.com",
+            "https://example.com/%00",
+            "",
+        ] {
+            assert_eq!(web_link(url), None, "{url}");
+        }
+        assert_eq!(web_link("https://{tenant}.example.com/login"), None);
+        assert_eq!(web_link(&format!("https://{}.com", "a".repeat(300))), None);
+        assert_eq!(
+            web_link(&format!("https://a.com/{}", "a".repeat(8192))),
+            None
+        );
     }
 }

@@ -28,6 +28,7 @@ class TaildropActivity : RuneActivity() {
         Os.setenv(ENV_DEVICE_NAME, deviceName, true)
 
         Os.setenv(ENV_APP_VERSION, TaildropUpdater.installedVersionName(this), true)
+        Os.setenv(ENV_ANDROID_SDK, Build.VERSION.SDK_INT.toString(), true)
 
         detectTailscaleIpv4()?.let { ip ->
             Os.setenv(ENV_LOCAL_IP, ip, true)
@@ -136,6 +137,7 @@ class TaildropActivity : RuneActivity() {
         private const val ENV_DEVICE_NAME = "TAILDROP_DEVICE_NAME"
         private const val ENV_LOCAL_IP = "TAILDROP_LOCAL_IP"
         private const val ENV_APP_VERSION = "TAILDROP_APP_VERSION"
+        private const val ENV_ANDROID_SDK = "TAILDROP_ANDROID_SDK"
         private const val INSTALL_SIGNAL_FILE = ".install-apk"
         private const val OPEN_FILE_SIGNAL_FILE = ".open-file"
         private const val REQUEST_CODE_POST_NOTIFICATIONS = 1002

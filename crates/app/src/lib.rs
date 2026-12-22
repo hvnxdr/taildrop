@@ -67,6 +67,7 @@ fn app_spec(size: (f32, f32), min_size: Option<(f32, f32)>) -> AppSpec<state::St
             ("add-device", state::add_device_scene),
             ("add-device-error", state::add_device_error_scene),
             ("statuses", state::statuses_scene),
+            ("received", state::received_scene),
             ("drop-overlay", state::drop_overlay_scene),
             ("pending-share", state::pending_share_scene),
             ("settings", state::settings_update_scene),
