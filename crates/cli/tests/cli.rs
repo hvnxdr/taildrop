@@ -1663,6 +1663,75 @@ async fn wait_for_tcp_listener(addr: SocketAddr) {
     }
 }
 
+#[test]
+fn an_unreadable_file_is_a_usage_error_not_an_unreachable_peer() {
+    let env = TestEnv::new();
+    let file = env.download_dir().join("secret");
+    fs::write(&file, "x").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&file).is_ok() {
+        return; // root can read it anyway
+    }
+    env.cmd()
+        .args(["send", "127.0.0.1:1"])
+        .arg(&file)
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("unreadable"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbox_reject_all_handles_offers_left_out_of_the_listing() {
+    let env = TestEnv::new();
+    let receiver = start_ephemeral_node(
+        env.config_dir().to_path_buf(),
+        env.download_dir().to_path_buf(),
+        "receiver",
+        false,
+    )
+    .await;
+    let socket = env.config_dir().join("control.sock");
+    let _handle = start_control_server(receiver.clone(), socket.clone())
+        .await
+        .expect("start control server");
+    let sender_env = TestEnv::new();
+    let sender = start_ephemeral_node(
+        sender_env.config_dir().to_path_buf(),
+        sender_env.download_dir().to_path_buf(),
+        "sender",
+        false,
+    )
+    .await;
+    // Five of these exceed the 8 MiB a listing can hold.
+    for _ in 0..5 {
+        sender
+            .send_text(
+                receiver.listen_addr,
+                "receiver".into(),
+                "a".repeat(1_900_000),
+            )
+            .await
+            .expect("send large text");
+    }
+
+    let reject_all = |extra: &[&str]| {
+        let assert = env
+            .cmd()
+            .args(["inbox", "reject", "--all", "--json", "--socket"])
+            .arg(&socket)
+            .args(extra)
+            .assert()
+            .success();
+        let stderr = String::from_utf8_lossy(&assert.get_output().stderr).into_owned();
+        (json_stdout(assert.get_output())["count"].as_u64(), stderr)
+    };
+    let (count, stderr) = reject_all(&["--dry-run"]);
+    assert_eq!(count, Some(4));
+    assert!(stderr.contains("1 more pending"), "{stderr}");
+    assert_eq!(reject_all(&[]), (Some(5), String::new()));
+    assert!(receiver.pending_incoming().await.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_control_socket_status_inbox_and_history_end_to_end() {
     let receiver_env = TestEnv::new();

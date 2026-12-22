@@ -117,8 +117,8 @@ pub async fn pull_offer_files(
         .with_context(|| format!("failed to create download dir {}", download_dir.display()))?;
 
     let mut saved = Vec::with_capacity(files.len());
-    for file in files {
-        let path = pull_single_file(client, offer, file, download_dir, events).await?;
+    for (index, file) in files.iter().enumerate() {
+        let path = pull_single_file(client, offer, index, file, download_dir, events).await?;
         saved.push(path);
     }
     let base = offer.sender_base_url.trim_end_matches('/');
@@ -134,12 +134,14 @@ pub async fn pull_offer_files(
 async fn pull_single_file(
     client: &Client,
     offer: &OfferRequest,
+    index: usize,
     file: &FileMeta,
     download_dir: &Path,
     events: &broadcast::Sender<DropEvent>,
 ) -> Result<PathBuf> {
     let safe_name = sanitize_filename(&file.name);
-    let part_path = download_dir.join(format!(".{}.{}.part", offer.offer_id, safe_name));
+    // Not named after the file: a name near NAME_MAX would leave no room for the affixes.
+    let part_path = download_dir.join(format!(".{}.{index}.part", offer.offer_id));
     let existing_len = match fs::metadata(&part_path).await {
         Ok(m) if m.len() <= file.size => m.len(),
         _ => 0,
@@ -158,11 +160,35 @@ async fn pull_single_file(
         .await
         .with_context(|| format!("failed to GET {url}"))?;
     let status = resp.status();
+    if status == reqwest::StatusCode::CONFLICT {
+        let _ = fs::remove_file(&part_path).await;
+        return Err(anyhow!(
+            "{safe_name}: the sender's file shrank since it was offered"
+        ));
+    }
     if !status.is_success() {
         return Err(anyhow!("transfer GET {url} failed with {status}"));
     }
 
-    let resumed = status == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0;
+    let resumed = status == reqwest::StatusCode::PARTIAL_CONTENT;
+    if resumed {
+        let content_range = resp
+            .headers()
+            .get(http::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        let requested = existing_len > 0 && existing_len < file.size;
+        if !requested
+            || !content_range.starts_with(&format!("bytes {existing_len}-"))
+            || !content_range.ends_with(&format!("/{}", file.size))
+        {
+            let _ = fs::remove_file(&part_path).await;
+            return Err(anyhow!(
+                "{safe_name}: sender returned the wrong range ({content_range:?}) for a {} byte file",
+                file.size
+            ));
+        }
+    }
     let mut out = if resumed {
         OpenOptions::new()
             .create(true)
@@ -183,7 +209,20 @@ async fn pull_single_file(
     let mut last_emitted = 0u64;
 
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("error reading transfer stream")?;
+        let chunk = chunk.with_context(|| {
+            format!(
+                "{safe_name}: transfer stopped after {transferred} of {} bytes",
+                file.size
+            )
+        })?;
+        if chunk.len() as u64 > file.size - transferred {
+            drop(out);
+            let _ = fs::remove_file(&part_path).await;
+            return Err(anyhow!(
+                "{safe_name}: sender sent more than the {} bytes offered",
+                file.size
+            ));
+        }
         out.write_all(&chunk).await?;
         transferred += chunk.len() as u64;
 
@@ -199,9 +238,15 @@ async fn pull_single_file(
     }
     out.flush().await?;
     drop(out);
+    if transferred < file.size {
+        return Err(anyhow!(
+            "{safe_name}: transfer stopped after {transferred} of {} bytes",
+            file.size
+        ));
+    }
 
     if let Some(expected_sha) = &file.sha256 {
-        let actual_sha = hash_file(&part_path).await?;
+        let actual_sha = hash_file(&part_path, file.size).await?;
         if !actual_sha.eq_ignore_ascii_case(expected_sha) {
             let _ = fs::remove_file(&part_path).await;
             return Err(anyhow!(
@@ -216,10 +261,12 @@ async fn pull_single_file(
     Ok(final_path)
 }
 
-pub async fn hash_file(path: &Path) -> Result<String> {
-    let mut f = fs::File::open(path)
+/// SHA-256 of the first `len` bytes, so a file that is still growing hashes as it was offered.
+pub async fn hash_file(path: &Path, len: u64) -> Result<String> {
+    let f = fs::File::open(path)
         .await
         .with_context(|| format!("failed to open {} for hashing", path.display()))?;
+    let mut f = f.take(len);
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -228,6 +275,20 @@ pub async fn hash_file(path: &Path) -> Result<String> {
             break;
         }
         hasher.update(&buf[..n]);
+    }
+    if f.limit() > 0 {
+        return Err(anyhow!(
+            "{} has less content than its size of {len} bytes",
+            path.display()
+        ));
+    }
+    // Files in /proc and some network mounts report no size, and would arrive empty.
+    let mut f = f.into_inner();
+    if len == 0 && f.read(&mut buf).await? > 0 && f.metadata().await?.len() == 0 {
+        return Err(anyhow!(
+            "{} has content but reports a size of 0 bytes",
+            path.display()
+        ));
     }
     Ok(hex::encode(hasher.finalize()))
 }
@@ -258,16 +319,12 @@ pub(crate) async fn claim_dest_path(dir: &Path, filename: &str) -> Result<PathBu
     let path = Path::new(filename);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
     let ext = path.extension().and_then(|s| s.to_str());
-    let candidates = std::iter::once(dir.join(filename))
-        .chain((1..10_000).map(|i| match ext {
-            Some(e) => dir.join(format!("{stem} ({i}).{e}")),
-            None => dir.join(format!("{stem} ({i})")),
+    let candidates = std::iter::once(fit_name("", stem, "", ext))
+        .chain((1..10_000).map(|i| fit_name("", stem, &format!(" ({i})"), ext)))
+        .chain(std::iter::once_with(|| {
+            fit_name(&format!("{}-", uuid::Uuid::new_v4()), stem, "", ext)
         }))
-        .chain(std::iter::once(dir.join(format!(
-            "{}-{}",
-            uuid::Uuid::new_v4(),
-            filename
-        ))));
+        .map(|name| dir.join(name));
     for candidate in candidates {
         match OpenOptions::new()
             .write(true)
@@ -287,4 +344,154 @@ pub(crate) async fn claim_dest_path(dir: &Path, filename: &str) -> Result<PathBu
         "no free file name for {filename} in {}",
         dir.display()
     ))
+}
+
+/// Longest file name, in bytes, that common filesystems accept.
+const MAX_NAME_BYTES: usize = 255;
+
+/// `{prefix}{stem}{suffix}.{ext}`, shortening `stem` to stay within [`MAX_NAME_BYTES`].
+fn fit_name(prefix: &str, stem: &str, suffix: &str, ext: Option<&str>) -> String {
+    let dot_ext = ext.map(|e| format!(".{e}")).unwrap_or_default();
+    let room = MAX_NAME_BYTES.saturating_sub(prefix.len() + suffix.len() + dot_ext.len());
+    let mut end = stem.len().min(room);
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    // An extension too long to keep is shortened along with the stem.
+    if end == 0 && ext.is_some() {
+        return fit_name(prefix, &format!("{stem}{dot_ext}"), suffix, None);
+    }
+    format!("{prefix}{}{suffix}{dot_ext}", &stem[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::DeviceIdentity;
+    use axum::body::{Body, Bytes};
+    use axum::response::Response;
+    use uuid::Uuid;
+
+    /// A sender that answers every GET with `status`, `content_range` and `chunks`, without a
+    /// Content-Length, and the offer of one `size`-byte file pointing at it.
+    async fn fake_sender(
+        size: u64,
+        status: u16,
+        content_range: Option<&'static str>,
+        chunks: &'static [&'static [u8]],
+    ) -> OfferRequest {
+        let app = axum::Router::new().fallback(move || async move {
+            let stream = futures_util::stream::iter(
+                chunks
+                    .iter()
+                    .map(|c| Ok::<_, std::io::Error>(Bytes::from_static(c))),
+            );
+            let mut response = Response::builder().status(status);
+            if let Some(range) = content_range {
+                response = response.header(http::header::CONTENT_RANGE, range);
+            }
+            response.body(Body::from_stream(stream)).unwrap()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let files = vec![FileMeta {
+            id: Uuid::new_v4().to_string(),
+            name: "f.bin".into(),
+            size,
+            sha256: None,
+        }];
+        OfferRequest::new_signed(
+            &DeviceIdentity::ephemeral("fake"),
+            format!("http://{addr}"),
+            OfferPayload::Files { files },
+        )
+        .unwrap()
+    }
+
+    async fn pull(offer: &OfferRequest, dir: &Path) -> Result<Vec<PathBuf>> {
+        let (events, _) = broadcast::channel(16);
+        pull_offer_files(&build_http_client(), offer, dir, &events).await
+    }
+
+    fn is_empty(dir: &Path) -> bool {
+        std::fs::read_dir(dir).unwrap().next().is_none()
+    }
+
+    #[tokio::test]
+    async fn a_file_that_grows_before_hashing_hashes_as_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.log");
+        std::fs::write(&path, b"as offered, and more").unwrap();
+        let hash = hash_file(&path, 10).await.unwrap();
+        assert_eq!(hash, hex::encode(Sha256::digest(b"as offered")));
+        assert!(hash_file(&path, 100).await.is_err());
+        // An empty log that got its first line is fine; a file without a real size isn't.
+        assert!(hash_file(&path, 0).await.is_ok());
+        #[cfg(target_os = "linux")]
+        assert!(hash_file(Path::new("/proc/version"), 0).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn more_than_the_offered_size_is_refused_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let offer = fake_sender(10, 200, None, &[b"0123456789", b"extra"]).await;
+        let err = pull(&offer, dir.path()).await.unwrap_err();
+        assert!(err.to_string().contains("more than the 10 bytes"), "{err}");
+        assert!(is_empty(dir.path()));
+    }
+
+    #[tokio::test]
+    async fn less_than_the_offered_size_is_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let offer = fake_sender(10, 200, None, &[b"0123"]).await;
+        let err = pull(&offer, dir.path()).await.unwrap_err();
+        assert!(err.to_string().contains("after 4 of 10 bytes"), "{err}");
+        assert!(!dir.path().join("f.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn resume_appends_only_the_requested_range() {
+        for (range, saved) in [
+            ("bytes 4-9/10", true),
+            ("bytes 0-9/10", false),
+            ("bytes 4-9/12", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let offer = fake_sender(10, 206, Some(range), &[b"456789"]).await;
+            let part = dir.path().join(format!(".{}.0.part", offer.offer_id));
+            std::fs::write(&part, b"0123").unwrap();
+            let result = pull(&offer, dir.path()).await;
+            if saved {
+                assert_eq!(std::fs::read(&result.unwrap()[0]).unwrap(), b"0123456789");
+            } else {
+                assert!(result.is_err(), "{range}");
+                assert!(is_empty(dir.path()), "{range}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn long_names_are_claimed_with_room_for_the_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            format!("{}.txt", "a".repeat(251)),
+            format!("a{}.txt", "é".repeat(125)),
+            "n".repeat(255),
+            format!("a.{}", "e".repeat(253)),
+            "w".repeat(600),
+        ] {
+            let first = claim_dest_path(dir.path(), &name).await.unwrap();
+            let second = claim_dest_path(dir.path(), &name).await.unwrap();
+            assert_ne!(first, second);
+            for path in [&first, &second] {
+                assert!(path.file_name().unwrap().len() <= MAX_NAME_BYTES);
+            }
+            let second = second.file_name().unwrap().to_str().unwrap();
+            assert!(second.contains(" (1)"), "{second}");
+            if name.ends_with(".txt") {
+                assert!(second.ends_with(" (1).txt"), "{second}");
+            }
+        }
+    }
 }

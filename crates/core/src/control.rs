@@ -8,7 +8,9 @@ use serde_json::Value;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::node::{DropRecord, TaildropNode};
+use crate::node::{DropDirection, DropRecord, DropStatus, TaildropNode};
+#[cfg(unix)]
+use crate::protocol::OfferTooLarge;
 use crate::protocol::{
     DropEvent, OfferRequest, OfferResponse, OfferStatus, PeerStatus, TransferProgress,
 };
@@ -28,9 +30,10 @@ use tokio::sync::broadcast;
 #[cfg(unix)]
 use tokio::task::JoinSet;
 
-/// Maximum bytes accepted for a single newline-delimited control frame (1 MiB).
+/// Maximum bytes accepted for a single newline-delimited control frame. Fits a record of the
+/// largest offer ([`crate::protocol::MAX_OFFER_BYTES`]) and the paths its files were saved to.
 #[cfg(unix)]
-const MAX_CONTROL_LINE_BYTES: usize = 1024 * 1024;
+const MAX_CONTROL_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 #[cfg(unix)]
 async fn read_capped_line<R: tokio::io::AsyncBufRead + Unpin>(
@@ -458,10 +461,7 @@ async fn handle_control_request(node: &TaildropNode, request: ControlRequest) ->
             };
             Ok(serde_json::to_value(peers)?)
         }
-        ControlRequest::ListInbox => {
-            let inbox = node.pending_incoming().await;
-            Ok(serde_json::to_value(inbox)?)
-        }
+        ControlRequest::ListInbox => fit_frame(node.pending_incoming().await, |_| true),
         ControlRequest::AcceptOffer { offer_id } => {
             node.accept_offer(offer_id).await?;
             Ok(json!({ "offer_id": offer_id, "status": "accepted" }))
@@ -475,7 +475,11 @@ async fn handle_control_request(node: &TaildropNode, request: ControlRequest) ->
             if let Some(limit) = limit {
                 history.truncate(limit);
             }
-            Ok(serde_json::to_value(history)?)
+            // The app takes its approval prompts from here, so those must not be left out.
+            fit_frame(history, |record| {
+                record.direction == DropDirection::Incoming
+                    && matches!(record.status, DropStatus::PendingApproval)
+            })
         }
         ControlRequest::AddPeer { target } => {
             Ok(serde_json::to_value(node.add_manual_peer(&target).await?)?)
@@ -508,6 +512,29 @@ async fn handle_control_request(node: &TaildropNode, request: ControlRequest) ->
     }
 }
 
+/// A list reply limited to one control frame: the entries that fit, giving `important` ones
+/// and then earlier ones precedence. Splitting it over several frames would break older clients.
+#[cfg(unix)]
+fn fit_frame<T: Serialize>(items: Vec<T>, important: impl Fn(&T) -> bool) -> Result<Value> {
+    // Headroom for the response envelope around the list.
+    let mut room = MAX_CONTROL_LINE_BYTES - 1024;
+    let mut fitted = vec![None; items.len()];
+    for pass in [true, false] {
+        for (slot, item) in fitted.iter_mut().zip(&items) {
+            if important(item) != pass {
+                continue;
+            }
+            let value = serde_json::to_value(item)?;
+            let len = serde_json::to_string(&value)?.len() + 1;
+            if len <= room {
+                room -= len;
+                *slot = Some(value);
+            }
+        }
+    }
+    Ok(Value::Array(fitted.into_iter().flatten().collect()))
+}
+
 #[cfg(unix)]
 async fn write_control_response(
     writer: &mut OwnedWriteHalf,
@@ -523,6 +550,10 @@ async fn write_control_response(
 #[cfg(unix)]
 async fn write_control_event(writer: &mut OwnedWriteHalf, event: &ControlEvent) -> Result<()> {
     let mut line = serde_json::to_string(event)?;
+    if line.len() >= MAX_CONTROL_LINE_BYTES {
+        // Clients drop the connection on a longer frame; this makes them reload their state.
+        line = serde_json::to_string(&ControlEvent::Lagged { skipped: 1 })?;
+    }
     line.push('\n');
     writer.write_all(line.as_bytes()).await?;
     writer.flush().await?;
@@ -565,6 +596,14 @@ impl ControlClient {
     ) -> Result<T> {
         let mut line = serde_json::to_string(&request)?;
         line.push('\n');
+        // The daemon hangs up on a longer frame, which would hide the reason.
+        if line.len() > MAX_CONTROL_LINE_BYTES {
+            return Err(OfferTooLarge {
+                bytes: line.len(),
+                files: matches!(request, ControlRequest::SendFiles { .. }),
+            }
+            .into());
+        }
         self.writer.write_all(line.as_bytes()).await?;
         self.writer.flush().await?;
         match self.read_response().await? {
@@ -796,7 +835,8 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::time::Duration;
 
-    use crate::node::{DropStatus, NodeConfig};
+    use crate::node::NodeConfig;
+    use crate::protocol::MAX_OFFER_BYTES;
 
     async fn spawn_test_node(name: &str, auto_accept: bool, dir: PathBuf) -> TaildropNode {
         TaildropNode::start(NodeConfig {
@@ -1091,5 +1131,82 @@ mod tests {
         let status_json = serde_json::to_value(ControlEvent::PeersUpdated { count: 3 }).unwrap();
         assert_eq!(status_json["type"], "peers_updated");
         assert_eq!(status_json["count"], 3);
+    }
+
+    #[tokio::test]
+    async fn large_texts_stay_within_control_frames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sender = spawn_test_node("sender", true, tmp.path().join("sender")).await;
+        let receiver = spawn_test_node("receiver", false, tmp.path().join("receiver")).await;
+        let socket_path = tmp.path().join("control.sock");
+        let _handle = start_control_server(receiver.clone(), socket_path.clone())
+            .await
+            .unwrap();
+        let connect = async || ControlClient::connect(&socket_path).await.unwrap();
+        let mut events = connect().await.subscribe_events().await.unwrap();
+        let mut client = connect().await;
+
+        // Control characters take six bytes each in JSON, so this is close to the limit.
+        let text = "\u{1}".repeat(MAX_OFFER_BYTES / 6 - 1000);
+        sender
+            .send_text(receiver.listen_addr, "receiver".into(), text)
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(20), events.next_event())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(event, Some(ControlEvent::OfferReceived { .. })));
+        assert_eq!(client.list_inbox().await.unwrap().len(), 1);
+        client.list_history(None).await.unwrap();
+
+        let err = client
+            .send_text(sender.listen_addr, "sender".into(), "\u{1}".repeat(400_000))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("send it as a file"), "{err:#}");
+        // Too large even for the request frame: the connection stays usable.
+        let err = client
+            .send_text(sender.listen_addr, "sender".into(), "a".repeat(9_000_000))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("send it as a file"), "{err:#}");
+        assert_eq!(client.status().await.unwrap().pending_inbox, 1);
+    }
+
+    #[test]
+    fn important_entries_get_a_place_in_a_full_frame() {
+        let big = "a".repeat(MAX_CONTROL_LINE_BYTES / 2 - 2000);
+        let items = vec![big.clone(), big.clone(), "wanted".to_string(), big.clone()];
+        let kept = fit_frame(items.clone(), |item| item == "wanted").unwrap();
+        assert_eq!(kept, json!([big, big, "wanted"]));
+
+        let wanted_last = vec![big.clone(), big.clone(), format!("wanted {big}")];
+        let kept = fit_frame(wanted_last.clone(), |item| item.starts_with("wanted")).unwrap();
+        assert_eq!(kept, json!([wanted_last[0], wanted_last[2]]));
+    }
+
+    #[tokio::test]
+    async fn an_event_too_large_for_a_frame_becomes_lagged() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (_, mut writer) = server.into_split();
+        let event = ControlEvent::TransferCompleted {
+            offer_id: Uuid::new_v4(),
+            saved_paths: vec![PathBuf::from("a".repeat(MAX_CONTROL_LINE_BYTES))],
+        };
+        // Nothing reads the socket yet, so writing the whole event would block.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            write_control_event(&mut writer, &event),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut line = String::new();
+        read_capped_line(&mut BufReader::new(client), &mut line)
+            .await
+            .unwrap();
+        let event = serde_json::from_str(&line).unwrap();
+        assert!(matches!(event, ControlEvent::Lagged { skipped: 1 }));
     }
 }

@@ -364,6 +364,10 @@ async fn handle_transfer(
     };
 
     let total = entry.size;
+    // A file that grew, such as a live log, still has the bytes that were offered.
+    if file.metadata().await.is_ok_and(|meta| meta.len() < total) {
+        return (StatusCode::CONFLICT, "file shrank since it was offered").into_response();
+    }
     let range_header = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())

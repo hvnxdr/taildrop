@@ -50,9 +50,40 @@ async fn fetch_inbox(client: &mut ControlClient) -> CliResult<Vec<Value>> {
     serialize_items(&items)
 }
 
+async fn count_pending(client: &mut ControlClient) -> CliResult<usize> {
+    let status = client
+        .status()
+        .await
+        .map_err(|err| CliError::general(err.context("failed to read daemon status")))?;
+    Ok(status.pending_inbox)
+}
+
+/// One reply can't hold every offer when several are huge.
+fn note_unlisted(ctx: &AppContext, pending: usize, listed: usize) {
+    if pending > listed && !ctx.output.quiet() {
+        eprintln!(
+            "note: {} more pending offers don't fit in this list; they show up once others are handled",
+            pending - listed
+        );
+    }
+}
+
+/// Up to `count` offers of a newest-first listing that aren't handled yet, oldest first: newer
+/// ones may have arrived since the command started.
+fn left_out(listed: Vec<Uuid>, handled: &[Uuid], count: usize) -> Vec<Uuid> {
+    listed
+        .into_iter()
+        .rev()
+        .filter(|id| !handled.contains(id))
+        .take(count)
+        .collect()
+}
+
 async fn list(ctx: &AppContext) -> CliResult<()> {
     let mut client = connect_client(ctx).await?;
+    let pending = count_pending(&mut client).await?;
     let values = fetch_inbox(&mut client).await?;
+    note_unlisted(ctx, pending, values.len());
 
     if ctx.output.is_json() {
         return ctx.output.print_json(&values);
@@ -105,7 +136,12 @@ async fn accept_or_reject(
     let mut client = connect_client(ctx).await?;
 
     let single = offer_id.is_some();
-    let ids: Vec<Uuid> = if all {
+    let pending = if all {
+        count_pending(&mut client).await?
+    } else {
+        0
+    };
+    let mut ids: Vec<Uuid> = if all {
         let values = fetch_inbox(&mut client).await?;
         values.iter().filter_map(extract_offer_uuid).collect()
     } else {
@@ -143,8 +179,12 @@ async fn accept_or_reject(
         }
     };
 
-    if !ctx.dry_run {
-        for id in &ids {
+    if ctx.dry_run && all {
+        note_unlisted(ctx, pending, ids.len());
+    }
+    let mut done = 0;
+    while !ctx.dry_run && done < ids.len() {
+        for id in &ids[done..] {
             let result = if action == "accept" {
                 client.accept_offer(*id).await
             } else {
@@ -155,6 +195,16 @@ async fn accept_or_reject(
                     err.context(format!("failed to {action} offer {id}")),
                 ));
             }
+        }
+        done = ids.len();
+        // Offers left out of the listing show up now. Stopping at the initial count leaves alone
+        // those that arrive meanwhile.
+        if done < pending {
+            let values = fetch_inbox(&mut client).await.map_err(|err| {
+                err.with_hint(format!("{done} of {pending} offers were already handled"))
+            })?;
+            let listed = values.iter().filter_map(extract_offer_uuid).collect();
+            ids.extend(left_out(listed, &ids, pending - done));
         }
     }
 
@@ -536,5 +586,17 @@ pub(super) fn render_status(value: &Value) -> String {
             serde_json::to_string(value).unwrap_or_else(|_| "-".to_string())
         }
         other => value_to_string(other).unwrap_or_else(|| "-".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offers_that_arrived_meanwhile_are_not_taken_for_left_out_ones() {
+        let [arrived, old, oldest, handled] = [1, 2, 3, 4].map(Uuid::from_u128);
+        let listed = vec![arrived, handled, old, oldest];
+        assert_eq!(left_out(listed, &[handled], 2), [oldest, old]);
     }
 }
