@@ -1663,6 +1663,23 @@ async fn wait_for_tcp_listener(addr: SocketAddr) {
     }
 }
 
+#[test]
+fn an_unreadable_file_is_a_usage_error_not_an_unreachable_peer() {
+    let env = TestEnv::new();
+    let file = env.download_dir().join("secret");
+    fs::write(&file, "x").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&file).is_ok() {
+        return; // root can read it anyway
+    }
+    env.cmd()
+        .args(["send", "127.0.0.1:1"])
+        .arg(&file)
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("unreadable"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inbox_reject_all_handles_offers_left_out_of_the_listing() {
     let env = TestEnv::new();

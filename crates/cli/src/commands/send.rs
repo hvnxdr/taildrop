@@ -183,18 +183,20 @@ pub async fn run(ctx: &AppContext, mut args: SendArgs) -> CliResult<()> {
         let mut total_bytes = 0u64;
         for item in args.items {
             let path = PathBuf::from(&item);
-            let meta = std::fs::metadata(&path).map_err(|err| {
+            let unreadable = |err| {
                 CliError::usage(format!(
                     "file not found or unreadable: {} ({err})",
                     path.display()
                 ))
-            })?;
+            };
+            let meta = std::fs::metadata(&path).map_err(unreadable)?;
             if !meta.is_file() {
                 return Err(CliError::usage(format!(
                     "not a regular file: {}",
                     path.display()
                 )));
             }
+            std::fs::File::open(&path).map_err(unreadable)?;
             total_bytes = total_bytes.saturating_add(meta.len());
             let name = path
                 .file_name()

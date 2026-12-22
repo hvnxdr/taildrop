@@ -277,7 +277,18 @@ pub async fn hash_file(path: &Path, len: u64) -> Result<String> {
         hasher.update(&buf[..n]);
     }
     if f.limit() > 0 {
-        return Err(anyhow!("{} shrank while it was read", path.display()));
+        return Err(anyhow!(
+            "{} has less content than its size of {len} bytes",
+            path.display()
+        ));
+    }
+    // Files in /proc and some network mounts report no size, and would arrive empty.
+    let mut f = f.into_inner();
+    if len == 0 && f.read(&mut buf).await? > 0 && f.metadata().await?.len() == 0 {
+        return Err(anyhow!(
+            "{} has content but reports a size of 0 bytes",
+            path.display()
+        ));
     }
     Ok(hex::encode(hasher.finalize()))
 }
@@ -415,6 +426,10 @@ mod tests {
         let hash = hash_file(&path, 10).await.unwrap();
         assert_eq!(hash, hex::encode(Sha256::digest(b"as offered")));
         assert!(hash_file(&path, 100).await.is_err());
+        // An empty log that got its first line is fine; a file without a real size isn't.
+        assert!(hash_file(&path, 0).await.is_ok());
+        #[cfg(target_os = "linux")]
+        assert!(hash_file(Path::new("/proc/version"), 0).await.is_err());
     }
 
     #[tokio::test]
